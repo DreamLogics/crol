@@ -78,8 +78,10 @@ fn one() -> u32 {
 
 Every type reachable from the root must implement `crol::Schema`. `crol`
 provides it for the scalars, `String`, `Option`, `Box`, `Rc`, `Arc`, `Cow`, the
-standard collections, `IndexMap`, tuples, arrays, `PathBuf`, `Duration` and
-`crol::Id`. For a type from another crate, such as a `chrono` date, say what it
+standard collections, `IndexMap`, tuples, arrays, `PathBuf`, `Duration`,
+`crol::Id`, `crol::IdOr` and `crol::Resolvable`. A `Resolvable<K, T>` is recorded
+as `Resolvable(K, T)`, and tools check a [resolvable's](language.md#resolvables)
+header against `K` and each alternative against `T`. For a type from another crate, such as a `chrono` date, say what it
 looks like in the data, with [`#[crol(schema = String)]`](#attributes) or
 `#[crol(schema = any)]`.
 

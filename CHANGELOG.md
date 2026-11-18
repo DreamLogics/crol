@@ -11,6 +11,28 @@ Before 1.0, any release may change the format (`SPEC.md` 14.6).
 
 ### Added
 
+- Resolvables (#41, `SPEC.md` 6.8, 10.15): a value written once for every
+  combination of a few bounded parameters, such as a unit's stats at each
+  level, `+artillery: \level in 0..3, elite -> Unit { hit_points: 120 + &level * 30, speed<elite & (level == 2)>: & * 1.1, .. }`.
+  Parameters are bounded by integer values and ranges, strings or booleans,
+  read as `&level`, and compared in conditions as parenthesised atoms,
+  `<(level >= 1) & civ_x>`, each counting 1 for specificity. Every alternative is
+  evaluated with the data, and is part of its fingerprint; Rust picks one with
+  `crol::Resolvable<(u32, bool), Unit>::resolve((1, true))`, whose deserializing
+  names the alternative in errors and stores identical ones once. Later layers
+  patch every alternative, or change the header in any way, and an entry that can
+  no longer apply is a warning. Reading a resolvable gives one, done in each
+  alternative. Conditions on parameters work in templates, list elements and
+  value mode too, where they stay in their block. The schema records
+  `Resolvable(K, T)`, and tools check the header against `K`. `crol explain`
+  takes an alternative, `'artillery<(level == 1) & (elite == true)>.name'`;
+  `crol::to_string` writes a resolvable back as its header, first alternative and
+  what the others change. The language server completes and hovers parameters
+  and marks them as parameters; the tree-sitter grammar and the Zed and Helix
+  queries know the syntax. Compiled layers are format 11.
+- Comparison macros (#41, `SPEC.md` 6.7): `eq!`, `ne!`, `lt!`, `le!`, `gt!` and
+  `ge!` give a boolean, comparing numbers, strings, chars and booleans; anything
+  else is an error.
 - Constants the program gives (#36, `SPEC.md` 6.1.4): `$name` reads a value
   given with `CrolComposer::with_constant("foo_count", 42)?`, any `Serialize`,
   the same in every layer and context: `field: & + $foo_count`. Selectors work

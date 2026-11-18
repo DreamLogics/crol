@@ -299,7 +299,9 @@ specific first. So:
 
 Specificity counts how much a condition says. `a` is 1, plus 1 for each
 ancestor; `!a` is 0; `a & b` adds up; `a | b` and `a ^ b` take the lower of the
-two. Entries of equal specificity keep their normal order.
+two. Entries of equal specificity keep their normal order. A condition on a
+[resolvable's parameters](language.md#resolvables), such as `(level >= 1)`, counts
+1 like a variant, so `<prod & (level == 2)>` is 2.
 
 ```crol
 // example.crod

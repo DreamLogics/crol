@@ -8,4 +8,6 @@
   (paren_expr)
 ] @rainbow.scope
 
-["{" "}" "[" "]" "(" ")" "<" ">"] @rainbow.bracket
+["{" "}" "[" "]" "(" ")"] @rainbow.bracket
+; Not the `<` and `>` of a comparison, `(level >= 1)`.
+(variant ["<" ">"] @rainbow.bracket)

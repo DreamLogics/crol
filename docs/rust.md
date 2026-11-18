@@ -717,6 +717,85 @@ $ HOME=/home/me cargo run
 the name errors give the text, and `from_str_with_ids` returns the
 [ids](#ids) too.
 
+## Resolvables
+
+A [resolvable](language.md#resolvables) loads into a `crol::Resolvable<K, T>`: a
+`T` for every alternative of its parameters, of which your program picks one with
+`resolve`. `K` is the parameter's type, or a tuple of them in header order:
+
+```rust
+// src/main.rs
+use std::collections::HashMap;
+
+use crol::{CrolComposer, CrolLayer, Resolvable};
+use serde::Deserialize;
+
+#[derive(Debug, Deserialize)]
+struct Unit {
+    name: String,
+    hit_points: u32,
+    speed: f64,
+}
+
+#[derive(Deserialize)]
+struct Defs {
+    units: HashMap<String, Resolvable<(u32, bool), Unit>>,
+}
+
+fn main() -> Result<(), crol::Error> {
+    let text = r#"
+        +units: {
+            artillery: \level in 0..3, elite -> Unit {
+                name: "Artillery",
+                hit_points: 120 + &level * 30,
+                speed: 1.0,
+                name<(level >= 1)>: "Hvy Artillery",
+                speed<elite & (level == 2)>: & * 1.5,
+            },
+        }
+    "#;
+    let defs: Defs = CrolComposer::new()
+        .load_layer(CrolLayer::from_sources("base", [("a.crod", text)]))
+        .compose()?;
+    let artillery = &defs.units["artillery"];
+    let unit = artillery.resolve((2, true)).unwrap();
+    println!("{} {} {}", unit.name, unit.hit_points, unit.speed);
+    println!("{:?}", artillery.resolve((3, false)).map(|u| &u.name));
+    for ((level, elite), unit) in artillery.iter().take(3) {
+        println!("{level} {elite}: {}", unit.hit_points);
+    }
+    println!("{} alternatives, {} distinct", artillery.len(), artillery.values().len());
+    Ok(())
+}
+```
+
+```console
+$ cargo run
+Hvy Artillery 180 1.5
+None
+0 false: 120
+0 true: 120
+1 false: 150
+6 alternatives, 4 distinct
+```
+
+- **Every alternative is evaluated with the data**, so `resolve` is a lookup, and
+  `None` for a key outside the domain. `iter()` goes through the domain in order,
+  the first parameter slowest; `keys()`, `values()` and `params()` give the parts.
+- **Identical alternatives are stored once**, as `(0, false)` and `(0, true)` are
+  here.
+- **Errors name the alternative**: a value that does not fit is reported with
+  where it is, `while deserializing units.artillery (level = 2, elite = true).hit_points`.
+  So is a parameter value that does not fit `K`, and a plain value where a
+  resolvable is expected is an error too.
+- **`K`** is an integer type, `bool`, `String`, or an enum of unit variants that
+  serde reads from the names a header writes (`kind in "basic" | "advanced"`, with
+  `#[serde(rename_all = "snake_case")]`).
+- **Writing one** with [`crol::to_string`](#writing-crol) gives the header and the
+  first alternative, with what the others change under their conditions, which
+  reads back to the same resolvable. Other serde formats see a map from each key to
+  its value. `Resolvable::from_fn` makes one in Rust.
+
 ## Views and queries
 
 Deserializing gives you a whole value in one context, in a type that mirrors it.

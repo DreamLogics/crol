@@ -48,6 +48,8 @@ const CONSTANT_NAME = new RegExp([
 ].join('|'));
 
 const PREC = {
+  // A resolvable's value takes everything to its right (SPEC.md 6.8).
+  resolvable: 0,
   fallback: 1,
   merge: 2,
   sum: 3,
@@ -95,6 +97,8 @@ module.exports = grammar({
     [$._id_key, $._primary],
     // At the start of a document, `["x"]` may be an accessor key or a list.
     [$.accessor, $.literal],
+    // In a condition, `((a)` may begin a group or a comparison: `((a) < 1)`.
+    [$.cond_name, $._cmp_parameter],
   ],
 
   rules: {
@@ -260,7 +264,7 @@ module.exports = grammar({
     // ---- Variants (SPEC.md 8.2) ----
 
     variant: $ => seq('<', $._condition, repeat(seq('+', $._condition)), '>'),
-    _condition: $ => choice($.cond_name, $.cond_not, $.cond_binary, $.cond_paren),
+    _condition: $ => choice($.cond_name, $.cond_not, $.cond_binary, $.cond_paren, $.cond_compare),
     cond_name: $ => $.identifier,
     cond_not: $ => prec(PREC.cond_not, seq('!', $._condition)),
     cond_paren: $ => seq('(', $._condition, ')'),
@@ -269,10 +273,37 @@ module.exports = grammar({
       prec.left(PREC.cond_xor, seq($._condition, '^', $._condition)),
       prec.left(PREC.cond_and, seq($._condition, '&', $._condition)),
     ),
+    // `(level >= 1)`: a comparison of parameters, literals and constants,
+    // with arithmetic (SPEC.md 6.8). A group without one of its operators,
+    // `(a | b)`, is a `cond_paren`. Its operands have the nodes of
+    // expressions; a parameter, named bare, is a `unit_name` with the field
+    // `parameter`.
+    cond_compare: $ => seq(
+      '(',
+      field('lhs', $._cmp_operand),
+      field('op', choice('==', '!=', '<', '<=', '>', '>=')),
+      field('rhs', $._cmp_operand),
+      ')',
+    ),
+    _cmp_operand: $ => choice(
+      alias($._cmp_binary, $.binary_expr),
+      alias($._cmp_prefix, $.prefix_expr),
+      alias($._cmp_paren, $.paren_expr),
+      alias($._cmp_parameter, $.unit_name),
+      $.literal,
+      $.constant,
+    ),
+    _cmp_binary: $ => choice(
+      prec.left(PREC.sum, seq(field('lhs', $._cmp_operand), field('op', choice('+', '-')), field('rhs', $._cmp_operand))),
+      prec.left(PREC.product, seq(field('lhs', $._cmp_operand), field('op', choice('*', '/', '%')), field('rhs', $._cmp_operand))),
+    ),
+    _cmp_prefix: $ => prec(PREC.prefix, seq('-', field('operand', $._cmp_operand))),
+    _cmp_paren: $ => seq('(', $._cmp_operand, ')'),
+    _cmp_parameter: $ => field('parameter', $.identifier),
 
     // ---- Expressions (SPEC.md 6) ----
 
-    _expression: $ => choice($.binary_expr, $.prefix_expr, $._postfix),
+    _expression: $ => choice($.binary_expr, $.prefix_expr, $.resolvable, $._postfix),
 
     binary_expr: $ => choice(
       prec.left(PREC.fallback, seq(field('lhs', $._expression), field('op', '??'), field('rhs', $._expression))),
@@ -348,6 +379,31 @@ module.exports = grammar({
     macro_call: $ => seq(field('name', $.identifier), '!', $.arg_list),
     arg_list: $ => seq('(', commaSep($._expression), ')'),
     unit_name: $ => $.identifier,
+
+    // ---- Resolvables (SPEC.md 6.8) ----
+
+    // `\level in 0..3 | 5, elite -> expr`. `in` is a keyword only here, and
+    // the value after `->` is all that follows.
+    resolvable: $ => prec.right(PREC.resolvable, seq(
+      '\\',
+      commaSep1($.param),
+      '->',
+      field('value', $._expression),
+    )),
+    // `level in 0..3 | 5`, or a boolean's bare `elite`.
+    param: $ => seq(
+      field('name', $.identifier),
+      optional(seq('in', $.param_alt, repeat(seq('|', $.param_alt)))),
+    ),
+    // `0..3`, `0..=2`, `-1`, `"a"`, `true`.
+    param_alt: $ => choice(
+      seq($._signed_int, optional(seq(choice('..', '..='), $._signed_int))),
+      $.string,
+      $.raw_string,
+      'true',
+      'false',
+    ),
+    _signed_int: $ => seq(optional('-'), $.integer),
 
     // ---- Tokens (SPEC.md 2) ----
 
