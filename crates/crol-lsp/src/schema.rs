@@ -228,7 +228,7 @@ fn named_in<'a>(
         return None;
     }
     match ty {
-        TypeExpr::Option(inner) | TypeExpr::IdOr(_, inner) => {
+        TypeExpr::Option(inner) | TypeExpr::IdOr(_, inner) | TypeExpr::Resolvable(_, inner) => {
             named_in(schema, inner, name, depth + 1)
         }
         TypeExpr::Named(path) => match schema.get(path)? {
@@ -287,7 +287,7 @@ fn payload_in(
     }
     match ty {
         TypeExpr::Option(inner) if name == "Some" => (index == 0).then(|| (**inner).clone()),
-        TypeExpr::Option(inner) | TypeExpr::IdOr(_, inner) => {
+        TypeExpr::Option(inner) | TypeExpr::IdOr(_, inner) | TypeExpr::Resolvable(_, inner) => {
             payload_in(schema, inner, name, index, depth + 1)
         }
         TypeExpr::Named(path) => match schema.get(path)? {
@@ -327,7 +327,7 @@ pub(crate) fn is_tuple(schema: &SchemaFile, shape: &Shape<'_>) -> bool {
     };
     match ty {
         TypeExpr::Tuple(_) => true,
-        TypeExpr::Option(inner) | TypeExpr::IdOr(_, inner) => {
+        TypeExpr::Option(inner) | TypeExpr::IdOr(_, inner) | TypeExpr::Resolvable(_, inner) => {
             is_tuple(schema, &Shape::Type((**inner).clone()))
         }
         _ => matches!(named_def(schema, ty), Some(TypeDef::TupleStruct { .. })),
@@ -415,7 +415,9 @@ fn flatten_into<'a>(
 /// `IdOr`.
 pub(crate) fn named_def<'a>(schema: &'a SchemaFile, ty: &TypeExpr) -> Option<&'a TypeDef> {
     match ty {
-        TypeExpr::Option(inner) | TypeExpr::IdOr(_, inner) => named_def(schema, inner),
+        TypeExpr::Option(inner) | TypeExpr::IdOr(_, inner) | TypeExpr::Resolvable(_, inner) => {
+            named_def(schema, inner)
+        }
         TypeExpr::Named(path) => schema.get(path),
         _ => None,
     }
@@ -440,7 +442,9 @@ pub(crate) fn rust_type(schema: &SchemaFile, ty: &TypeExpr) -> String {
 /// `/* … */`.
 pub(crate) fn struct_definition(schema: &SchemaFile, ty: &TypeExpr) -> Option<String> {
     let mut ty = ty;
-    while let TypeExpr::Option(inner) | TypeExpr::IdOr(_, inner) = ty {
+    while let TypeExpr::Option(inner) | TypeExpr::IdOr(_, inner) | TypeExpr::Resolvable(_, inner) =
+        ty
+    {
         ty = inner;
     }
     let TypeExpr::Named(path) = ty else {
@@ -506,9 +510,10 @@ fn step(
     }
     match (ty, step) {
         // A path goes into a value written in place, never through an id.
-        (TypeExpr::Option(inner) | TypeExpr::IdOr(_, inner), _) => {
-            self::step(schema, inner, step, depth + 1)
-        }
+        (
+            TypeExpr::Option(inner) | TypeExpr::IdOr(_, inner) | TypeExpr::Resolvable(_, inner),
+            _,
+        ) => self::step(schema, inner, step, depth + 1),
         (TypeExpr::Named(path), _) => match schema.get(path)? {
             TypeDef::Struct { fields, .. } => match step {
                 PathStep::Field(name) => field_step(schema, fields, name, step, depth),
@@ -551,7 +556,9 @@ pub(crate) fn struct_of<'a>(
     ty: &TypeExpr,
 ) -> Option<(&'a str, &'a IndexMap<String, Field>)> {
     match ty {
-        TypeExpr::Option(inner) | TypeExpr::IdOr(_, inner) => struct_of(schema, inner),
+        TypeExpr::Option(inner) | TypeExpr::IdOr(_, inner) | TypeExpr::Resolvable(_, inner) => {
+            struct_of(schema, inner)
+        }
         TypeExpr::Named(path) => match schema.get(path)? {
             TypeDef::Struct { name, fields, .. } => Some((name, fields)),
             TypeDef::Newtype { inner, .. } | TypeDef::Transparent { inner, .. } => {
@@ -603,6 +610,24 @@ fn placeholder_at(schema: &SchemaFile, ty: &TypeExpr, depth: usize) -> String {
         TypeExpr::Id(_) => "@\"\"".to_owned(),
         // The value, which shows more of the shape than an empty id.
         TypeExpr::IdOr(_, inner) => placeholder_at(schema, inner, depth + 1),
+        // A header for each parameter the key has, of its kind.
+        TypeExpr::Resolvable(key, inner) => {
+            let one = |ty: &TypeExpr, name: String| match ty {
+                TypeExpr::Bool => name,
+                TypeExpr::String => format!("{name} in \"\""),
+                _ => format!("{name} in 0..1"),
+            };
+            let params = match &**key {
+                TypeExpr::Tuple(types) if types.len() > 1 => types
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| one(t, format!("p{i}")))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                key => one(key, "p".to_owned()),
+            };
+            format!("\\{params} -> {}", placeholder_at(schema, inner, depth + 1))
+        }
         TypeExpr::Option(_) => "None".to_owned(),
         TypeExpr::Tuple(items) => format!("({})", many(items)),
         TypeExpr::Map(..) => "{}".to_owned(),

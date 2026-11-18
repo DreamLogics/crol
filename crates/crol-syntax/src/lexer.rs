@@ -164,6 +164,7 @@ impl Lexer<'_> {
             }
             '.' => DOT,
             '+' => PLUS,
+            '-' if self.eat('>') => ARROW,
             '-' => MINUS,
             '*' => STAR,
             '/' => SLASH,
@@ -181,6 +182,7 @@ impl Lexer<'_> {
             ';' => SEMI,
             '!' => BANG,
             '$' => DOLLAR,
+            '\\' => BACKSLASH,
             c => {
                 self.error(
                     start,

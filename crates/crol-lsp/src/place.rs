@@ -591,6 +591,7 @@ impl<'a> Walker<'_, 'a> {
                     PathStep::Field(name) => name.clone(),
                     PathStep::Accessor(i) => i.to_string(),
                     PathStep::Element(i) => i.to_string(),
+                    PathStep::Alternative(_) => String::new(),
                 };
                 let range = self.tokens[i].range;
                 self.start_target(current, name, range);

@@ -331,6 +331,7 @@ mod raw;
 mod reader;
 #[cfg(feature = "_remote")]
 mod remote;
+mod resolvable;
 mod resolve;
 pub mod schema;
 mod ser;
@@ -359,6 +360,7 @@ pub use reader::CrolReader;
 
 /// The error type of `crol`, as the specification names it.
 pub type CrolError = Error;
+pub use crol_eval::ParamValue;
 #[doc(hidden)]
 pub use expression::__value_text;
 pub use expression::{Expression, IntoExpression};
@@ -369,6 +371,7 @@ pub use loader::{
 };
 pub use mode::Mode;
 pub use raw::RawValue;
+pub use resolvable::Resolvable;
 pub use resolve::{DataPath, DataStep, IdResolver, IdScope, ResolvedId, ScopeChain, ScopeKind};
 pub use schema::Schema;
 

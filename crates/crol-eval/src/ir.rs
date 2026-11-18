@@ -185,8 +185,165 @@ pub(crate) enum ExprKind {
     Scope(ExprId),
     Binary(BinOp, ExprId, ExprId),
     Macro(MacroKind, Box<[ExprId]>),
+    /// `\level in 0..3 -> body`: the body for every alternative of the
+    /// header (`SPEC.md` 6.8).
+    Resolvable(Box<(Arc<Header>, ExprId)>),
     /// An expression that failed to lower; the error is already reported.
     Error,
+}
+
+/// The most alternatives one resolvable has: the product of its
+/// parameters' values (`SPEC.md` 6.8).
+pub(crate) const MAX_RESOLVABLE_ALTERNATIVES: usize = 4096;
+
+/// A resolvable's header: its parameters, in the order written.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Header {
+    pub(crate) params: Vec<Param>,
+    pub(crate) span: Span,
+}
+
+/// A parameter of a resolvable, and the values it takes, in domain order.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Param {
+    pub(crate) name: Arc<str>,
+    pub(crate) values: Vec<ParamValue>,
+    pub(crate) span: Span,
+}
+
+impl Header {
+    /// Every alternative, in domain order: the first parameter varies
+    /// slowest.
+    pub(crate) fn alternatives(&self) -> Vec<Vec<ParamValue>> {
+        let mut out = vec![Vec::new()];
+        for param in &self.params {
+            let mut next = Vec::with_capacity(out.len() * param.values.len());
+            for prefix in &out {
+                for value in &param.values {
+                    let mut alt = prefix.clone();
+                    alt.push(value.clone());
+                    next.push(alt);
+                }
+            }
+            out = next;
+        }
+        out
+    }
+
+    /// The names of the parameters, in order.
+    pub(crate) fn names(&self) -> impl Iterator<Item = &Arc<str>> {
+        self.params.iter().map(|p| &p.name)
+    }
+
+    /// The header as written, for messages: `\level in 0..3, elite`.
+    pub(crate) fn describe(&self) -> String {
+        let params: Vec<String> = self.params.iter().map(Param::describe).collect();
+        format!("\\{}", params.join(", "))
+    }
+}
+
+impl Param {
+    /// The parameter as a header writes it, its values as ranges where they
+    /// run: `level in 0..3 | 5`, `elite`.
+    pub(crate) fn describe(&self) -> String {
+        if self.values == [ParamValue::Bool(false), ParamValue::Bool(true)] {
+            return self.name.to_string();
+        }
+        let mut alts = Vec::new();
+        let mut i = 0;
+        while i < self.values.len() {
+            if let ParamValue::Int(start) = self.values[i] {
+                let mut end = i;
+                while let Some(ParamValue::Int(next)) = self.values.get(end + 1)
+                    && Some(*next) == start.checked_add((end + 1 - i) as i128)
+                {
+                    end += 1;
+                }
+                if end > i {
+                    let last = start + (end - i) as i128;
+                    alts.push(match last.checked_add(1) {
+                        Some(after) => format!("{start}..{after}"),
+                        None => format!("{start}..={last}"),
+                    });
+                    i = end + 1;
+                    continue;
+                }
+            }
+            alts.push(self.values[i].to_string());
+            i += 1;
+        }
+        format!("{} in {}", self.name, alts.join(" | "))
+    }
+}
+
+/// A value of a parameter: an integer, a string or a boolean.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ParamValue {
+    /// An integer.
+    Int(i128),
+    /// A string.
+    Str(Arc<str>),
+    /// A boolean.
+    Bool(bool),
+}
+
+impl ParamValue {
+    /// The kind, for messages: `an integer`.
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            ParamValue::Int(_) => "an integer",
+            ParamValue::Str(_) => "a string",
+            ParamValue::Bool(_) => "a boolean",
+        }
+    }
+
+    /// Whether two values are of one kind.
+    pub fn same_kind(&self, other: &ParamValue) -> bool {
+        std::mem::discriminant(self) == std::mem::discriminant(other)
+    }
+}
+
+macro_rules! param_from_int {
+    ($($ty:ty),*) => {
+        $(
+            impl From<$ty> for ParamValue {
+                fn from(value: $ty) -> Self {
+                    ParamValue::Int(value as i128)
+                }
+            }
+        )*
+    };
+}
+
+param_from_int!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, usize);
+
+impl From<bool> for ParamValue {
+    fn from(value: bool) -> Self {
+        ParamValue::Bool(value)
+    }
+}
+
+impl From<&str> for ParamValue {
+    fn from(value: &str) -> Self {
+        ParamValue::Str(value.into())
+    }
+}
+
+impl From<String> for ParamValue {
+    fn from(value: String) -> Self {
+        ParamValue::Str(value.into())
+    }
+}
+
+/// Writes the value as CROL does: `3`, `"a"`, `true`.
+impl std::fmt::Display for ParamValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ParamValue::Int(i) => write!(f, "{i}"),
+            ParamValue::Str(s) => f.write_str(&crate::value::quote(s)),
+            ParamValue::Bool(b) => write!(f, "{b}"),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -211,6 +368,9 @@ pub(crate) enum RefKind {
     /// by name, never as a value, so that one compiled layer serves any
     /// constants.
     Constant(Arc<str>),
+    /// `&level`: a resolvable's parameter (`SPEC.md` 6.8), its value in the
+    /// alternative being evaluated.
+    Param(Arc<str>),
 }
 
 /// Whose default `&default` is (`SPEC.md` 6.1.3): a field path from the
@@ -267,6 +427,67 @@ pub(crate) enum MacroKind {
     /// `seal!(value)`: every key in the value, at any depth, is sealed, and
     /// no key can be added to it or removed (`SPEC.md` 5.4).
     Seal,
+    /// `eq!(a, b)` and the other comparisons (`SPEC.md` 6.7).
+    Compare(Comparison),
+}
+
+/// A comparison, as a macro or in a condition (`SPEC.md` 6.7, 6.8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Comparison {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+impl Comparison {
+    /// The macro's name, without `!`.
+    pub(crate) fn macro_name(self) -> &'static str {
+        match self {
+            Comparison::Eq => "eq",
+            Comparison::Ne => "ne",
+            Comparison::Lt => "lt",
+            Comparison::Le => "le",
+            Comparison::Gt => "gt",
+            Comparison::Ge => "ge",
+        }
+    }
+
+    /// The operator a condition writes: `==`, `<=`.
+    pub(crate) fn symbol(self) -> &'static str {
+        match self {
+            Comparison::Eq => "==",
+            Comparison::Ne => "!=",
+            Comparison::Lt => "<",
+            Comparison::Le => "<=",
+            Comparison::Gt => ">",
+            Comparison::Ge => ">=",
+        }
+    }
+
+    /// Whether `ordering`, of the left operand to the right, satisfies it.
+    pub(crate) fn holds(self, ordering: std::cmp::Ordering) -> bool {
+        use std::cmp::Ordering::*;
+        match self {
+            Comparison::Eq => ordering == Equal,
+            Comparison::Ne => ordering != Equal,
+            Comparison::Lt => ordering == Less,
+            Comparison::Le => ordering != Greater,
+            Comparison::Gt => ordering == Greater,
+            Comparison::Ge => ordering != Less,
+        }
+    }
+
+    pub(crate) const ALL: [Comparison; 6] = [
+        Comparison::Eq,
+        Comparison::Ne,
+        Comparison::Lt,
+        Comparison::Le,
+        Comparison::Gt,
+        Comparison::Ge,
+    ];
 }
 
 impl MacroKind {
@@ -280,7 +501,12 @@ impl MacroKind {
             "max" => MacroKind::Max,
             "abs" => MacroKind::Abs,
             "seal" => MacroKind::Seal,
-            _ => return None,
+            _ => {
+                return Comparison::ALL
+                    .into_iter()
+                    .find(|c| c.macro_name() == name)
+                    .map(MacroKind::Compare);
+            }
         })
     }
 
@@ -294,6 +520,14 @@ impl MacroKind {
             MacroKind::Max => "max!",
             MacroKind::Abs => "abs!",
             MacroKind::Seal => "seal!",
+            MacroKind::Compare(c) => match c {
+                Comparison::Eq => "eq!",
+                Comparison::Ne => "ne!",
+                Comparison::Lt => "lt!",
+                Comparison::Le => "le!",
+                Comparison::Gt => "gt!",
+                Comparison::Ge => "ge!",
+            },
         }
     }
 
@@ -305,6 +539,7 @@ impl MacroKind {
             MacroKind::Clamp => (3, Some(3)),
             MacroKind::Min | MacroKind::Max => (2, None),
             MacroKind::Abs | MacroKind::Seal => (1, Some(1)),
+            MacroKind::Compare(_) => (2, Some(2)),
         }
     }
 
@@ -337,6 +572,14 @@ impl MacroKind {
             MacroKind::Max => "max!(a, b, ...)",
             MacroKind::Abs => "abs!(x)",
             MacroKind::Seal => "seal!(value)",
+            MacroKind::Compare(c) => match c {
+                Comparison::Eq => "eq!(a, b)",
+                Comparison::Ne => "ne!(a, b)",
+                Comparison::Lt => "lt!(a, b)",
+                Comparison::Le => "le!(a, b)",
+                Comparison::Gt => "gt!(a, b)",
+                Comparison::Ge => "ge!(a, b)",
+            },
         }
     }
 
@@ -386,6 +629,14 @@ impl MacroKind {
                 "`x` without its sign. An integer stays an integer, and one \
                  whose result does not fit is an error."
             }
+            MacroKind::Compare(c) => match c {
+                Comparison::Eq => "Whether `a` equals `b`.",
+                Comparison::Ne => "Whether `a` differs from `b`.",
+                Comparison::Lt => "Whether `a` is below `b`.",
+                Comparison::Le => "Whether `a` is at most `b`.",
+                Comparison::Gt => "Whether `a` is above `b`.",
+                Comparison::Ge => "Whether `a` is at least `b`.",
+            },
         }
     }
 }
@@ -466,6 +717,10 @@ pub(crate) struct Entry {
     pub(crate) value: Option<ExprId>,
     /// The target's span.
     pub(crate) span: Span,
+    /// A condition on parameters alone, in a block whose location is not
+    /// fixed: the entry applies in the alternatives where it holds, after
+    /// the block's other entries (`SPEC.md` 6.8).
+    pub(crate) condition: Option<Box<crate::cond::Cond>>,
 }
 
 #[derive(Debug)]

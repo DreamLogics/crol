@@ -1,0 +1,5 @@
+1-base/errors.crod:1:29: the alternatives overlap: `5` is in the bound already
+1-base/errors.crod:2:26: a parameter's values are of one kind: this is a string, the first is an integer
+1-base/errors.crod:3:19: the range `3..3` is empty
+1-base/errors.crod:4:17: the parameter `level` is in the header twice
+1-base/errors.crod:5:25: `p` is already bound, so it cannot name a parameter

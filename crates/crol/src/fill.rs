@@ -60,6 +60,11 @@ impl Filler<'_> {
             // An id has nothing to fill; a value written in place does.
             (TypeExpr::IdOr(..), ValueKind::Id(_)) => {}
             (TypeExpr::IdOr(_, inner), _) => self.value(value, inner, variant, depth + 1),
+            (TypeExpr::Resolvable(_, inner), ValueKind::Resolvable(resolvable)) => {
+                for value in &mut resolvable.values {
+                    self.value(value, inner, None, depth + 1);
+                }
+            }
             (
                 TypeExpr::List(item) | TypeExpr::Set(item) | TypeExpr::Array(item, _),
                 ValueKind::List(items),

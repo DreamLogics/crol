@@ -511,6 +511,10 @@ pub enum TypeExpr {
     /// `crol::IdOr<T>`: an id, with the types it may refer to as in `Id`,
     /// or a value of the second type written in place.
     IdOr(Vec<String>, Box<TypeExpr>),
+    /// `crol::Resolvable<K, T>`: a value of the second type for every
+    /// alternative of a resolvable's parameters, whose values are of the
+    /// first type, or a tuple of them in header order (`SPEC.md` 6.8).
+    Resolvable(Box<TypeExpr>, Box<TypeExpr>),
     /// `Option<T>`.
     Option(Box<TypeExpr>),
     /// `Vec<T>`, `VecDeque<T>` or a slice.
@@ -632,7 +636,9 @@ impl SchemaFile {
         }
         match ty {
             TypeExpr::Map(..) => true,
-            TypeExpr::Option(inner) | TypeExpr::IdOr(_, inner) => self.has_keys(inner, depth + 1),
+            TypeExpr::Option(inner) | TypeExpr::IdOr(_, inner) | TypeExpr::Resolvable(_, inner) => {
+                self.has_keys(inner, depth + 1)
+            }
             TypeExpr::Named(path) => match self.get(path) {
                 Some(TypeDef::Struct { .. }) => true,
                 Some(TypeDef::Newtype { inner, .. } | TypeDef::Transparent { inner, .. }) => {
@@ -1030,7 +1036,9 @@ fn is_none(value: &crate::Value) -> bool {
 fn named_type(expr: &TypeExpr) -> Option<&str> {
     match expr {
         TypeExpr::Named(path) => Some(path),
-        TypeExpr::Option(inner) | TypeExpr::IdOr(_, inner) => named_type(inner),
+        TypeExpr::Option(inner) | TypeExpr::IdOr(_, inner) | TypeExpr::Resolvable(_, inner) => {
+            named_type(inner)
+        }
         _ => None,
     }
 }
@@ -1126,6 +1134,9 @@ pub fn type_name(expr: &TypeExpr) -> String {
         }
         TypeExpr::Id(refers) => format!("Id({refers:?})"),
         TypeExpr::IdOr(refers, inner) => format!("IdOr({refers:?}, {})", type_name(inner)),
+        TypeExpr::Resolvable(key, inner) => {
+            format!("Resolvable({}, {})", type_name(key), type_name(inner))
+        }
         other => format!("{other:?}"),
     }
 }
@@ -1199,6 +1210,15 @@ impl Schema for crate::Id {
 impl<T: Schema> Schema for crate::IdOr<T> {
     fn describe(registry: &mut Registry) -> TypeRef {
         TypeExpr::IdOr(Vec::new(), Box::new(T::describe(registry)))
+    }
+}
+
+impl<K: Schema, T: Schema> Schema for crate::Resolvable<K, T> {
+    fn describe(registry: &mut Registry) -> TypeRef {
+        TypeExpr::Resolvable(
+            Box::new(K::describe(registry)),
+            Box::new(T::describe(registry)),
+        )
     }
 }
 

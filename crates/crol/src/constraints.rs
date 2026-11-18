@@ -150,6 +150,12 @@ impl Walker<'_> {
             // A constraint is on values; an id is a name.
             (TypeExpr::IdOr(..), ValueKind::Id(_)) => {}
             (TypeExpr::IdOr(_, inner), _) => self.constrain(name, inner, value),
+            // On every alternative.
+            (TypeExpr::Resolvable(_, inner), ValueKind::Resolvable(resolvable)) => {
+                for value in &resolvable.values {
+                    self.constrain(name, inner, value);
+                }
+            }
             (
                 TypeExpr::List(inner) | TypeExpr::Set(inner) | TypeExpr::Array(inner, _),
                 ValueKind::List(items) | ValueKind::Tuple(items),
@@ -220,6 +226,11 @@ impl Walker<'_> {
             (TypeExpr::Option(inner), _) => self.value(inner, unwrap_some(value)),
             (TypeExpr::IdOr(..), ValueKind::Id(_)) => {}
             (TypeExpr::IdOr(_, inner), _) => self.value(inner, value),
+            (TypeExpr::Resolvable(_, inner), ValueKind::Resolvable(resolvable)) => {
+                for value in &resolvable.values {
+                    self.value(inner, value);
+                }
+            }
             (
                 TypeExpr::List(inner) | TypeExpr::Set(inner) | TypeExpr::Array(inner, _),
                 ValueKind::List(items) | ValueKind::Tuple(items),
@@ -604,6 +615,16 @@ impl SchemaDefaults {
             (TypeExpr::IdOr(..), ValueKind::Id(_), _)
             | (TypeExpr::IdOr(..), _, ValueKind::Id(_)) => {}
             (TypeExpr::IdOr(_, inner), ..) => self.sealed_in(inner, before, after, path, found),
+            // Alternative by alternative, where both have the same ones.
+            (
+                TypeExpr::Resolvable(_, inner),
+                ValueKind::Resolvable(a),
+                ValueKind::Resolvable(b),
+            ) if a.params == b.params => {
+                for (&i, &j) in a.alternatives.iter().zip(&b.alternatives) {
+                    self.sealed_in(inner, &a.values[i], &b.values[j], path, found);
+                }
+            }
             (TypeExpr::Map(_, inner), ValueKind::Keyed(a), ValueKind::Keyed(b)) => {
                 for (key, old) in &a.entries {
                     if let Some(new) = b.entries.get(key) {

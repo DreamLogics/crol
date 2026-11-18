@@ -6030,3 +6030,48 @@ fn each_stack_evaluates_with_its_own_constants() {
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
     client.stop();
 }
+
+#[test]
+fn parameters_complete_hover_and_have_a_semantic_token() {
+    let dir = workspace("lsp-parameters", &[("a.crol", "a: 1\n")]);
+    let mut client = Client::start(&dir);
+    let mut buffer = Buffer::open(&client, &dir, "a.crol");
+    // After `&` in a resolvable's body, and in a condition there.
+    let items = buffer.complete(&mut client, r"\level in 0..3, elite -> { hp: &| }");
+    let found = labels(&items);
+    assert!(
+        found.contains(&"level") && found.contains(&"elite"),
+        "{found:?}"
+    );
+    let level = items.iter().find(|i| i["label"] == "level").unwrap();
+    assert_eq!(level["detail"], "parameter: level in 0..3");
+    let items = buffer.complete(&mut client, r"\level in 0..3 -> { hp: 1, hp<|>: 2 }");
+    assert!(labels(&items).contains(&"level"), "{items:?}");
+    // Not in the header, where nothing is visible yet.
+    let items = buffer.complete(&mut client, r"\level in 0..3, x in &| -> 1");
+    assert!(!labels(&items).contains(&"level"), "{items:?}");
+    let about = "```crol\nlevel in 0..3\n```\n\nA parameter of the resolvable \
+                 `\\level in 0..3, elite -> ...`: in each alternative, one of these values \
+                 (`SPEC.md` 6.8).";
+    for marked in [
+        r"\le|vel in 0..3, elite -> { hp: &level }",
+        r"\level in 0..3, elite -> { hp: &le|vel }",
+        r"\level in 0..3, elite -> { hp: 1, hp<(le|vel > 1)>: 2 }",
+    ] {
+        assert_eq!(buffer.hover(&mut client, marked), about, "{marked}");
+    }
+    buffer.change(&client, "\\l in 0..2 -> &l\n");
+    let result = client.request(
+        "textDocument/semanticTokens/full",
+        json!({ "textDocument": { "uri": buffer.uri } }),
+    );
+    let data: Vec<u64> = result["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n.as_u64().unwrap())
+        .collect();
+    // The declared `l` (parameter 5, declaration), then `&` and `l`.
+    assert_eq!(data, [0, 1, 1, 5, 1, 0, 13, 1, 5, 0, 0, 1, 1, 5, 0]);
+    client.stop();
+}

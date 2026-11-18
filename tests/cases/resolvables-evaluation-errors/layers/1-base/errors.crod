@@ -1,0 +1,5 @@
++compare: \level in 0..2 -> { a: 1, a<(level == "x")>: 2 },
++macro: eq!(1, "1"),
++gone: \level in 0..2, elite -> { a: &elite },
+gone: \level in 0..2 -> &,
++ok: 1,

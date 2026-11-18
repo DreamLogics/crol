@@ -1,0 +1,20 @@
+// A unit's stats at each upgrade level, and whether it is elite
+// (SPEC.md 6.8).
++artillery: \level in 0..3, elite -> Unit {
+    name: "Artillery",
+    hit_points: 120 + &level * 30,
+    speed: 1.0,
+    is_heavy: ge!(&level, 1),
+    is_base: eq!(&level, 0),
+    name<(level >= 1)>: "Hvy Artillery",
+    speed<elite & (level == 2)>: & * 1.5,
+    name<(level >= 1) & civ_x>: "X Hvy Artillery",
+},
+
+// A template is a resolvable too; its conditions stay in its block.
+upgrade := \tier in "basic" | "advanced" -> {
+    cost: 100,
+    <(tier == "advanced")> { cost: 250, bonus: 1 },
+},
+
++research: { armour: &upgrade, label: &root.artillery.name },

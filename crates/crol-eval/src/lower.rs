@@ -9,7 +9,7 @@ use crol_syntax::SyntaxKind;
 use crol_syntax::ast::{self, AstNode};
 
 use crate::binary::Part;
-use crate::cond::Cond;
+use crate::cond::{Arith, Compare, Cond, Operand, Scalar};
 use crate::diagnostic::Diagnostic;
 use crate::ir::*;
 use crate::literal;
@@ -154,6 +154,7 @@ pub(crate) fn lower_document(file: FileId, document: &ast::Document) -> LoweredD
         templates: HashMap::new(),
         uses: Vec::new(),
         binds: Vec::new(),
+        params: Vec::new(),
     };
     // Templates are visible in every document of every layer (`SPEC.md`
     // 6.1.2): those of this one are collected first, and the others are
@@ -452,6 +453,9 @@ impl Shift {
                 ExprKind::Binary(*op, self.exprs + lhs, self.exprs + rhs)
             }
             ExprKind::Macro(kind, items) => ExprKind::Macro(*kind, self.exprs(items).into()),
+            ExprKind::Resolvable(resolvable) => {
+                ExprKind::Resolvable(Box::new((resolvable.0.clone(), self.exprs + resolvable.1)))
+            }
             ExprKind::Error => ExprKind::Error,
         };
         Expr {
@@ -477,6 +481,7 @@ impl Shift {
                     path: entry.path.clone(),
                     value: entry.value.map(|value| self.exprs + value),
                     span: entry.span,
+                    condition: entry.condition.clone(),
                 })
                 .collect(),
             defaults: block.defaults,
@@ -543,6 +548,9 @@ struct Lowerer {
     /// The `&default` target of the block being lowered, for its value binds
     /// and lifted entries.
     block_target: DefaultTarget,
+    /// The parameters of the resolvables around what is being lowered,
+    /// outermost first (`SPEC.md` 6.8).
+    params: Vec<(Arc<str>, Span)>,
 }
 
 /// A block whose location is fixed: an entry's value, the right side of
@@ -676,6 +684,13 @@ fn has_variant(target: ast::Target) -> bool {
         .any(|s| matches!(s, ast::Selector::Variant(_)))
 }
 
+/// Whether a condition names a variant.
+fn has_names(condition: &Cond) -> bool {
+    let mut names = Vec::new();
+    condition.names(&mut names);
+    !names.is_empty()
+}
+
 /// The changes a reference's variant selector makes to the context: names
 /// made active, and with `!` inactive. Lowering has checked that it uses
 /// only names, `!` and `&` (`SPEC.md` 8.4).
@@ -683,6 +698,8 @@ fn context_changes(condition: &Cond) -> Vec<(Arc<str>, bool, Span)> {
     fn walk(c: &Cond, active: bool, out: &mut Vec<(Arc<str>, bool, Span)>) {
         match c {
             Cond::Name(name, span) => out.push((name.clone(), active, *span)),
+            // Lowering has refused these in a reference.
+            Cond::Param(..) | Cond::Compare(_) => {}
             Cond::Not(inner) => walk(inner, !active, out),
             Cond::And(a, b) | Cond::Or(a, b) | Cond::Xor(a, b) => {
                 walk(a, active, out);
@@ -739,6 +756,7 @@ pub(crate) fn lower_value_document(
         templates: HashMap::new(),
         uses: Vec::new(),
         binds: Vec::new(),
+        params: Vec::new(),
     };
     let type_name = lowerer.attributes(document);
     let root = match document.expr() {
@@ -1070,9 +1088,289 @@ impl Lowerer {
         }
     }
 
-    /// A variant selector's `+` list of conditions.
+    /// An operand of a comparison in a condition (`SPEC.md` 6.8).
+    fn operand(&mut self, expr: &ast::Expr) -> Option<Operand> {
+        let span = self.span(expr.syntax());
+        Some(match expr {
+            ast::Expr::UnitName(unit) => Operand::Param(self.name(unit.name()?.text()), span),
+            ast::Expr::Constant(constant) => {
+                Operand::Constant(self.name(constant.name()?.text()), span)
+            }
+            ast::Expr::Paren(paren) => self.operand(&paren.inner()?)?,
+            ast::Expr::Literal(literal) => Operand::Literal(self.scalar(literal, false)?, span),
+            ast::Expr::Prefix(prefix) => match prefix.operand()? {
+                ast::Expr::Literal(literal)
+                    if literal.token().is_some_and(|t| {
+                        matches!(t.kind(), SyntaxKind::INT | SyntaxKind::FLOAT)
+                    }) =>
+                {
+                    Operand::Literal(self.scalar(&literal, true)?, span)
+                }
+                operand => Operand::Neg(Box::new(self.operand(&operand)?), span),
+            },
+            ast::Expr::Binary(binary) => {
+                let op = match binary.op()? {
+                    ast::BinaryOp::Add => Arith::Add,
+                    ast::BinaryOp::Sub => Arith::Sub,
+                    ast::BinaryOp::Mul => Arith::Mul,
+                    ast::BinaryOp::Div => Arith::Div,
+                    ast::BinaryOp::Rem => Arith::Rem,
+                    _ => return None,
+                };
+                let lhs = self.operand(&binary.lhs()?)?;
+                let rhs = self.operand(&binary.rhs()?)?;
+                Operand::Arith(op, Box::new(lhs), Box::new(rhs), span)
+            }
+            // The parser reported what else is here.
+            _ => return None,
+        })
+    }
+
+    fn scalar(&mut self, literal: &ast::Literal, negative: bool) -> Option<Scalar> {
+        let token = literal.token()?;
+        let span = self.token_span(&token);
+        Some(match token.kind() {
+            SyntaxKind::INT => match literal::int(token.text(), negative) {
+                Ok(value) => Scalar::Int(value),
+                Err(message) => {
+                    self.error(span, message);
+                    return None;
+                }
+            },
+            SyntaxKind::FLOAT => match literal::float(token.text(), negative) {
+                Ok(value) => Scalar::Float(value),
+                Err(message) => {
+                    self.error(span, message);
+                    return None;
+                }
+            },
+            SyntaxKind::STRING | SyntaxKind::RAW_STRING => {
+                Scalar::Str(Arc::from(literal::string(token.text())))
+            }
+            SyntaxKind::CHAR => Scalar::Char(literal::char(token.text())),
+            SyntaxKind::TRUE_KW => Scalar::Bool(true),
+            SyntaxKind::FALSE_KW => Scalar::Bool(false),
+            _ => return None,
+        })
+    }
+
+    /// A resolvable's header, its parameters' values worked out and checked
+    /// (`SPEC.md` 6.8); `None` where it has an error, which is reported.
+    fn header(&mut self, resolvable: &ast::Resolvable) -> Option<Arc<Header>> {
+        let span = self.span(resolvable.syntax());
+        let mut params: Vec<Param> = Vec::new();
+        let mut failed = false;
+        for param in resolvable.params() {
+            let Some(name) = param.name() else {
+                failed = true;
+                continue;
+            };
+            let name_span = self.token_span(&name);
+            let text = name.text();
+            if RESERVED_BIND_NAMES.contains(&text) {
+                self.error(name_span, format!("`{text}` cannot be a parameter name"));
+                failed = true;
+                continue;
+            }
+            if let Some(other) = params.iter().find(|p| &*p.name == text) {
+                let diagnostic = Diagnostic::error(
+                    name_span,
+                    format!("the parameter `{text}` is in the header twice"),
+                )
+                .with_related(other.span, "the other one");
+                self.diagnostics.push(diagnostic);
+                failed = true;
+                continue;
+            }
+            if let Some((_, other)) = self.params.iter().find(|(p, _)| &**p == text) {
+                let diagnostic = Diagnostic::error(
+                    name_span,
+                    format!("`{text}` is already a parameter of a resolvable around this"),
+                )
+                .with_related(*other, "the parameter");
+                self.diagnostics.push(diagnostic);
+                failed = true;
+                continue;
+            }
+            let bound = self.scopes.iter().rev().find_map(|s| {
+                s.entry_binds
+                    .get(text)
+                    .map(|b| b.2)
+                    .or_else(|| s.value_binds.get(text).map(|b| b.1))
+            });
+            if let Some(other) = bound {
+                let diagnostic = Diagnostic::error(
+                    name_span,
+                    format!("`{text}` is already bound, so it cannot name a parameter"),
+                )
+                .with_related(other, "the bind");
+                self.diagnostics.push(diagnostic);
+                failed = true;
+                continue;
+            }
+            match self.param_values(&param) {
+                Some(values) => {
+                    let name = self.name(text);
+                    if self.data_mode {
+                        self.binds.push((name.clone(), name_span));
+                    }
+                    params.push(Param {
+                        name,
+                        values,
+                        span: name_span,
+                    });
+                }
+                None => failed = true,
+            }
+        }
+        if failed {
+            return None;
+        }
+        if params.is_empty() {
+            self.error(span, "a resolvable needs at least one parameter");
+            return None;
+        }
+        let count = params
+            .iter()
+            .try_fold(1usize, |n, p| n.checked_mul(p.values.len()))
+            .unwrap_or(usize::MAX);
+        if count > MAX_RESOLVABLE_ALTERNATIVES {
+            let shown = if count == usize::MAX {
+                "more".to_owned()
+            } else {
+                count.to_string()
+            };
+            self.error(
+                span,
+                format!(
+                    "the header has {shown} alternatives, more than the {MAX_RESOLVABLE_ALTERNATIVES} allowed"
+                ),
+            );
+            return None;
+        }
+        Some(Arc::new(Header { params, span }))
+    }
+
+    /// The values of a parameter's bound, in the order written; a boolean
+    /// without one takes `false` and `true`.
+    fn param_values(&mut self, param: &ast::Param) -> Option<Vec<ParamValue>> {
+        if !param.has_bound() {
+            return Some(vec![ParamValue::Bool(false), ParamValue::Bool(true)]);
+        }
+        let mut values: Vec<ParamValue> = Vec::new();
+        let mut seen: HashSet<ParamValue> = HashSet::new();
+        let mut first_kind: Option<(&'static str, Span)> = None;
+        let mut ok = true;
+        let alts: Vec<ast::ParamAlt> = param.alts().collect();
+        if alts.is_empty() {
+            return None;
+        }
+        for alt in alts {
+            let span = self.span(alt.syntax());
+            let alt_values: Vec<ParamValue> = match alt.kind() {
+                None => return None,
+                Some(ast::ParamAltKind::Int(token, negative)) => {
+                    vec![ParamValue::Int(self.param_int(&token, negative, span)?)]
+                }
+                Some(ast::ParamAltKind::Range {
+                    start,
+                    end,
+                    inclusive,
+                }) => {
+                    let start = self.param_int(&start.0, start.1, span)?;
+                    let end = self.param_int(&end.0, end.1, span)?;
+                    let end = if inclusive {
+                        end.checked_add(1)
+                    } else {
+                        Some(end)
+                    };
+                    let Some(end) = end.filter(|end| *end > start) else {
+                        self.error(
+                            span,
+                            format!("the range `{}` is empty", alt.syntax().text()),
+                        );
+                        ok = false;
+                        continue;
+                    };
+                    let len = end.checked_sub(start).and_then(|n| usize::try_from(n).ok());
+                    match len {
+                        Some(len) if len <= MAX_RESOLVABLE_ALTERNATIVES => {
+                            (start..end).map(ParamValue::Int).collect()
+                        }
+                        _ => {
+                            self.error(
+                                span,
+                                format!(
+                                    "the range `{}` has more than the {MAX_RESOLVABLE_ALTERNATIVES} values a resolvable may have",
+                                    alt.syntax().text()
+                                ),
+                            );
+                            return None;
+                        }
+                    }
+                }
+                Some(ast::ParamAltKind::Token(token)) => match token.kind() {
+                    SyntaxKind::STRING | SyntaxKind::RAW_STRING => {
+                        vec![ParamValue::Str(Arc::from(literal::string(token.text())))]
+                    }
+                    SyntaxKind::TRUE_KW => vec![ParamValue::Bool(true)],
+                    SyntaxKind::FALSE_KW => vec![ParamValue::Bool(false)],
+                    // The parser reported it.
+                    _ => return None,
+                },
+            };
+            let kind = alt_values[0].kind_name();
+            match first_kind {
+                None => first_kind = Some((kind, span)),
+                Some((first, first_span)) if first != kind => {
+                    let diagnostic = Diagnostic::error(
+                        span,
+                        format!(
+                            "a parameter's values are of one kind: this is {kind}, the first is {first}"
+                        ),
+                    )
+                    .with_related(first_span, "the first");
+                    self.diagnostics.push(diagnostic);
+                    ok = false;
+                    continue;
+                }
+                Some(_) => {}
+            }
+            for value in alt_values {
+                if !seen.insert(value.clone()) {
+                    self.error(
+                        span,
+                        format!("the alternatives overlap: `{value}` is in the bound already"),
+                    );
+                    ok = false;
+                    break;
+                }
+                values.push(value);
+            }
+        }
+        ok.then_some(values)
+    }
+
+    fn param_int(
+        &mut self,
+        token: &crol_syntax::SyntaxToken,
+        negative: bool,
+        span: Span,
+    ) -> Option<i128> {
+        match literal::int(token.text(), negative) {
+            Ok(value) => Some(value),
+            Err(message) => {
+                self.error(span, message);
+                None
+            }
+        }
+    }
+
+    /// A variant selector's `+` list of conditions. A value-mode document
+    /// takes conditions on parameters alone (`SPEC.md` 6.8).
     fn variant_list(&mut self, variant: &ast::Variant) -> Option<Vec<Cond>> {
-        if !self.data_mode {
+        let list: Option<Vec<Cond>> = variant.conditions().map(|c| self.condition(&c)).collect();
+        if !self.data_mode && list.as_ref().is_none_or(|list| list.iter().any(has_names)) {
             let span = self.span(variant.syntax());
             self.error(
                 span,
@@ -1080,14 +1378,137 @@ impl Lowerer {
             );
             return None;
         }
-        variant.conditions().map(|c| self.condition(&c)).collect()
+        list
+    }
+
+    /// Lowers a conditional entry of a block whose location is not fixed,
+    /// if its conditions are on parameters alone: it stays in the block,
+    /// and applies where its condition holds (`SPEC.md` 6.8). `false`, with
+    /// nothing reported, where a condition names a variant.
+    fn local(
+        &mut self,
+        entry: &ast::AnyEntry,
+        conditions: &[Option<Cond>],
+        out: &mut Vec<Entry>,
+    ) -> bool {
+        // Variants are refused before anything is lowered, so that they
+        // are reported as they always are.
+        if entry.syntax().descendants().any(|node| {
+            node.kind() == SyntaxKind::COND_NAME
+                && ast::CondName::cast(node)
+                    .and_then(|n| n.name())
+                    .is_none_or(|name| !self.params.iter().any(|(p, _)| &**p == name.text()))
+        }) {
+            return false;
+        }
+        let (target, op, value, replace, if_set, seal) = match entry {
+            ast::AnyEntry::Entry(e) => {
+                if let Some(bind) = e.bind() {
+                    let span = self.span(bind.syntax());
+                    self.error(span, "a bind cannot name a conditional entry");
+                }
+                (
+                    e.target(),
+                    Some(set_op(e.op())),
+                    e.value(),
+                    e.op() == ast::EntryOp::Replace,
+                    false,
+                    e.is_sealed(),
+                )
+            }
+            ast::AnyEntry::Remove(e) => (e.target(), None, None, false, e.if_set(), e.is_sealed()),
+            ast::AnyEntry::VariantBlock(block) => {
+                let Some(variant) = block.variant() else {
+                    return true;
+                };
+                let Some(list) = self.variant_list(&variant) else {
+                    return true;
+                };
+                let Some(inner) = distribute(conditions, &list) else {
+                    let span = self.span(variant.syntax());
+                    self.error(span, TOO_MANY_ALTERNATIVES);
+                    return true;
+                };
+                for entry in block.entries() {
+                    let is_conditional = match &entry {
+                        ast::AnyEntry::VariantBlock(_) => true,
+                        ast::AnyEntry::Entry(e) => e.target().is_some_and(has_variant),
+                        ast::AnyEntry::Remove(e) => e.target().is_some_and(has_variant),
+                        _ => false,
+                    };
+                    if matches!(entry, ast::AnyEntry::Entry(_) | ast::AnyEntry::Remove(_))
+                        || is_conditional
+                    {
+                        self.local(&entry, &inner, out);
+                    } else {
+                        let span = self.span(entry.syntax());
+                        self.error(
+                            span,
+                            "a spread, `..` or value bind cannot be conditional; write the fields it would set",
+                        );
+                    }
+                }
+                return true;
+            }
+            _ => return false,
+        };
+        let Some(target) = target else { return true };
+        let span = self.span(target.syntax());
+        let mut lists = Vec::new();
+        let Some((key, path)) = self.target_with_conditions(&target, &mut lists) else {
+            return true;
+        };
+        let mut alternatives = conditions.to_vec();
+        for list in &lists {
+            let Some(more) = distribute(&alternatives, list) else {
+                self.error(span, TOO_MANY_ALTERNATIVES);
+                return true;
+            };
+            alternatives = more;
+        }
+        let value = value.map(|value| self.expr(&value));
+        let value = value.map(|value| self.scoped(entry, value));
+        for condition in alternatives {
+            out.push(Entry {
+                op,
+                replace,
+                if_set,
+                seal,
+                key: key.clone(),
+                key_optional: key_is_optional(&target),
+                path: path.clone(),
+                value,
+                span,
+                condition: condition.map(Box::new),
+            });
+        }
+        true
     }
 
     fn condition(&mut self, condition: &ast::Condition) -> Option<Cond> {
         Some(match condition {
             ast::Condition::Name(name) => {
                 let token = name.name()?;
-                Cond::Name(Arc::from(token.text()), self.token_span(&token))
+                let span = self.token_span(&token);
+                if self.params.iter().any(|(p, _)| &**p == token.text()) {
+                    Cond::Param(self.name(token.text()), span)
+                } else {
+                    Cond::Name(Arc::from(token.text()), span)
+                }
+            }
+            ast::Condition::Compare(compare) => {
+                let span = self.span(compare.syntax());
+                let op = match compare.op()? {
+                    ast::CompareOp::Eq => Comparison::Eq,
+                    ast::CompareOp::Ne => Comparison::Ne,
+                    ast::CompareOp::Lt => Comparison::Lt,
+                    ast::CompareOp::Le => Comparison::Le,
+                    ast::CompareOp::Gt => Comparison::Gt,
+                    ast::CompareOp::Ge => Comparison::Ge,
+                };
+                let lhs = self.operand(&compare.lhs()?)?;
+                let rhs = self.operand(&compare.rhs()?)?;
+                Cond::Compare(Arc::new(Compare { op, lhs, rhs, span }))
             }
             ast::Condition::Not(not) => Cond::Not(Box::new(self.condition(&not.operand()?)?)),
             ast::Condition::Paren(paren) => self.condition(&paren.inner()?)?,
@@ -1434,6 +1855,9 @@ impl Lowerer {
                         let conditions = fixed.conditions.clone();
                         self.lift(entry, fixed, &conditions);
                     }
+                    // Conditions on parameters alone are evaluated where the
+                    // block is (`SPEC.md` 6.8).
+                    None if self.local(entry, &[None], &mut lowered) => {}
                     None if !self.data_mode => {
                         let span = self.span(entry.syntax());
                         self.error(
@@ -1487,6 +1911,7 @@ impl Lowerer {
                         path,
                         value,
                         span: target_span,
+                        condition: None,
                     });
                 }
                 ast::AnyEntry::Remove(entry) => {
@@ -1504,6 +1929,7 @@ impl Lowerer {
                             path,
                             value: None,
                             span: self.span(target.syntax()),
+                            condition: None,
                         });
                     }
                 }
@@ -1565,6 +1991,15 @@ impl Lowerer {
         if let Some(other) = visible {
             let diagnostic = Diagnostic::error(span, format!("`{name}` is already bound"))
                 .with_related(other, "the other bind");
+            self.diagnostics.push(diagnostic);
+            return false;
+        }
+        if let Some((_, other)) = self.params.iter().find(|(p, _)| &**p == name) {
+            let diagnostic = Diagnostic::error(
+                span,
+                format!("`{name}` is already a parameter of a resolvable around this"),
+            )
+            .with_related(*other, "the parameter");
             self.diagnostics.push(diagnostic);
             return false;
         }
@@ -1737,6 +2172,29 @@ impl Lowerer {
                 None => self.ir.add_expr(ExprKind::Error, span),
             },
             ast::Expr::Reference(reference) => self.reference(reference, span),
+            ast::Expr::Resolvable(resolvable) => {
+                let header = self.header(resolvable);
+                let pushed = header.as_ref().map_or(0, |h| h.params.len());
+                if let Some(header) = &header {
+                    self.params
+                        .extend(header.params.iter().map(|p| (p.name.clone(), p.span)));
+                }
+                // The body is where the resolvable is: a block in it keeps
+                // the location, and lifts its variant entries.
+                self.fixed = fixed;
+                let body = match resolvable.body() {
+                    Some(body) => self.expr(&body),
+                    None => self.ir.add_expr(ExprKind::Error, span),
+                };
+                self.fixed = None;
+                self.params.truncate(self.params.len() - pushed);
+                match header {
+                    Some(header) => self
+                        .ir
+                        .add_expr(ExprKind::Resolvable(Box::new((header, body))), span),
+                    None => self.ir.add_expr(ExprKind::Error, span),
+                }
+            }
             ast::Expr::Constant(constant) => match constant.name() {
                 Some(name) => {
                     let name = self.name(name.text());
@@ -1908,7 +2366,7 @@ impl Lowerer {
                 .syntax()
                 .descendants()
                 .any(|node| match node.kind() {
-                    SyntaxKind::COND_PAREN => true,
+                    SyntaxKind::COND_PAREN | SyntaxKind::COND_COMPARE => true,
                     SyntaxKind::COND_BINARY => ast::CondBinary::cast(node)
                         .and_then(|b| b.op())
                         .is_some_and(|op| op != ast::CondOp::And),
@@ -1967,7 +2425,7 @@ impl Lowerer {
         let Some(kind) = MacroKind::from_name(&name) else {
             self.error(
                 span,
-                format!("there is no macro `{name}!`; the macros are `round!`, `floor!`, `ceil!`, `clamp!`, `min!`, `max!`, `abs!` and `seal!`"),
+                format!("there is no macro `{name}!`; the macros are `round!`, `floor!`, `ceil!`, `clamp!`, `min!`, `max!`, `abs!`, `seal!`, and the comparisons `eq!`, `ne!`, `lt!`, `le!`, `gt!` and `ge!`"),
             );
             return self.ir.add_expr(ExprKind::Error, span);
         };
@@ -1992,6 +2450,11 @@ impl Lowerer {
             ast::ReferenceKind::Top => RefKind::Top,
             ast::ReferenceKind::Root => RefKind::Root,
             ast::ReferenceKind::Default => RefKind::Default(Box::new(self.default_target.clone())),
+            ast::ReferenceKind::Bind(name)
+                if self.params.iter().any(|(p, _)| &**p == name.text()) =>
+            {
+                RefKind::Param(self.name(name.text()))
+            }
             ast::ReferenceKind::Bind(name) => {
                 let name = name.text();
                 let innermost = self.scopes.len();

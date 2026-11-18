@@ -341,6 +341,7 @@ fn place_of(root: &Value, steps: &[PathStep]) -> Option<Vec<DataStep>> {
                 DataStep::Index(usize::try_from(*i).ok()?)
             }
             (PathStep::Accessor(i), _) => DataStep::Key(Key::Int(*i)),
+            (PathStep::Alternative(_), _) => continue,
         };
         value = step_into(value, &next)?;
         out.push(next);

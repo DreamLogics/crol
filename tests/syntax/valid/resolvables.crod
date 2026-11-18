@@ -1,0 +1,10 @@
++artillery: \level in 0..3 | 5, kind in "a" | "b", elite -> Unit {
+    hp: 120 + &level * 30,
+    heavy: ge!(&level, 1)
+    hp<(level >= 1) & elite>: & * 2
+    <(kind != "a") | (level + 1 < $max * 2)> { tag: "x" }
+    n<(-level <= 0)>: 1
+}
+range: \x in -2..=2,
+    y in true -> [&x]
+artillery.hp<(level == 2) & (elite == true)>: & + 1

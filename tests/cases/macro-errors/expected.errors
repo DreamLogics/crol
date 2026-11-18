@@ -1,4 +1,4 @@
-1-base/a.crod:1:11: there is no macro `sqrt!`; the macros are `round!`, `floor!`, `ceil!`, `clamp!`, `min!`, `max!`, `abs!` and `seal!`
+1-base/a.crod:1:11: there is no macro `sqrt!`; the macros are `round!`, `floor!`, `ceil!`, `clamp!`, `min!`, `max!`, `abs!`, `seal!`, and the comparisons `eq!`, `ne!`, `lt!`, `le!`, `gt!` and `ge!`
 1-base/a.crod:2:13: round! takes 1 or 2 arguments, not 0
 1-base/a.crod:3:19: clamp! takes 3 arguments, not 2
 1-base/a.crod:4:24: round! takes 1 or 2 arguments, not 3

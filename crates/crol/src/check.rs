@@ -588,6 +588,50 @@ impl<'a> Checker<'a> {
         self.id(value, id, refers, path, &path.data_path());
     }
 
+    /// Checks a resolvable's parameters against the key's type: one
+    /// parameter's values against it, or several against a tuple of as
+    /// many types (`SPEC.md` 6.8).
+    fn resolvable_header(
+        &mut self,
+        value: &Value,
+        resolvable: &crol_eval::Resolvable,
+        key: &TypeExpr,
+        path: Path<'_>,
+    ) {
+        let types: Vec<&TypeExpr> = match (key, resolvable.params.len()) {
+            (_, 1) => vec![key],
+            (TypeExpr::Tuple(types), n) if types.len() == n => types.iter().collect(),
+            (_, n) => {
+                self.error(
+                    value.span,
+                    format!(
+                        "the resolvable has {n} parameters (`{}`), so its key is a tuple of {n} types; the type here is {}",
+                        resolvable.header(),
+                        describe(key)
+                    ),
+                    path,
+                );
+                return;
+            }
+        };
+        for (param, ty) in resolvable.params.iter().zip(types) {
+            for v in &param.values {
+                if !param_fits(self.schema, ty, v) {
+                    self.error(
+                        value.span,
+                        format!(
+                            "the parameter `{}` takes the value {v}, which is not {}",
+                            param.name,
+                            describe(ty)
+                        ),
+                        path,
+                    );
+                    break;
+                }
+            }
+        }
+    }
+
     /// `names` is what names the value's type so far (`SPEC.md` 10.2).
     fn value(&mut self, value: &'a Value, ty: &'a TypeExpr, path: Path<'_>, names: TypeNames<'_>) {
         let int =
@@ -632,6 +676,18 @@ impl<'a> Checker<'a> {
                 }
                 true
             }
+            // The header against the key's type, and every alternative
+            // against the value's (`SPEC.md` 6.8).
+            TypeExpr::Resolvable(key, inner) => match &value.kind {
+                ValueKind::Resolvable(resolvable) => {
+                    self.resolvable_header(value, resolvable, key, path);
+                    for alternative in &resolvable.values {
+                        self.value(alternative, inner, path, TypeNames::default());
+                    }
+                    true
+                }
+                _ => false,
+            },
             TypeExpr::Option(inner) => match &value.kind {
                 ValueKind::UnitName(n) if &**n == "None" => true,
                 ValueKind::NamedTuple(n, items) if &**n == "Some" && items.len() == 1 => {
@@ -1041,6 +1097,39 @@ fn is_integer(ty: &TypeExpr) -> bool {
     )
 }
 
+/// Whether a parameter's value fits a key's type: a number of an integer
+/// type in its range, a string, a boolean, or the name of a unit variant.
+fn param_fits(schema: &SchemaFile, ty: &TypeExpr, value: &crol_eval::ParamValue) -> bool {
+    use crol_eval::ParamValue;
+    let int = |min: i128, max: i128| matches!(value, ParamValue::Int(i) if *i >= min && *i <= max);
+    match ty {
+        TypeExpr::Any => true,
+        TypeExpr::Bool => matches!(value, ParamValue::Bool(_)),
+        TypeExpr::String => matches!(value, ParamValue::Str(_)),
+        TypeExpr::I8 => int(i8::MIN.into(), i8::MAX.into()),
+        TypeExpr::I16 => int(i16::MIN.into(), i16::MAX.into()),
+        TypeExpr::I32 => int(i32::MIN.into(), i32::MAX.into()),
+        TypeExpr::I64 => int(i64::MIN.into(), i64::MAX.into()),
+        TypeExpr::I128 => int(i128::MIN, i128::MAX),
+        TypeExpr::U8 => int(0, u8::MAX.into()),
+        TypeExpr::U16 => int(0, u16::MAX.into()),
+        TypeExpr::U32 => int(0, u32::MAX.into()),
+        TypeExpr::U64 => int(0, u64::MAX.into()),
+        TypeExpr::U128 => int(0, i128::MAX),
+        TypeExpr::Named(path) => match (schema.get(path), value) {
+            (Some(TypeDef::Enum { variants, .. }), ParamValue::Str(name)) => variants
+                .iter()
+                .any(|(n, v)| n == &**name || v.aliases.iter().any(|a| a == &**name)),
+            (Some(TypeDef::Newtype { inner, .. } | TypeDef::Transparent { inner, .. }), _) => {
+                param_fits(schema, inner, value)
+            }
+            (None, _) => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 pub(crate) fn describe(ty: &TypeExpr) -> String {
     match ty {
         TypeExpr::Bool => "a boolean".into(),
@@ -1061,6 +1150,9 @@ pub(crate) fn describe(ty: &TypeExpr) -> String {
         TypeExpr::Bytes => "a list of bytes".into(),
         TypeExpr::Id(_) => "an id (`@name`)".into(),
         TypeExpr::IdOr(_, inner) => format!("an id (`@name`) or {}", describe(inner)),
+        TypeExpr::Resolvable(_, inner) => {
+            format!("a resolvable (`\\params -> ...`) of {}", describe(inner))
+        }
         TypeExpr::Option(_) => "`Some(...)` or `None`".into(),
         TypeExpr::List(_) | TypeExpr::Set(_) => "a list".into(),
         TypeExpr::Array(_, n) => format!("a tuple of {n}"),
