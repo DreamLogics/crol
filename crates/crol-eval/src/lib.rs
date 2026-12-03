@@ -41,10 +41,12 @@ mod variants;
 
 pub use constants::{Constants, closest};
 pub use diagnostic::{Diagnostic, Related, Severity};
+pub use ir::ParamValue;
 pub use order::{LayerTarget, layer_target};
 pub use source::{FileId, Location, SourceFile, Sources, Span};
 pub use value::{
-    IdPath, Key, Keyed, Value, ValueKind, format_float, is_identifier, quote, quote_char,
+    IdPath, Key, Keyed, Resolvable, ResolvableParam, Value, ValueKind, format_float, is_identifier,
+    quote, quote_char,
 };
 pub use variants::{Context, VariantId, Variants};
 
@@ -951,10 +953,72 @@ pub fn parse_path(text: &str) -> Result<(String, Vec<PathStep>), String> {
                     _ => PathStep::Field(literal::string(token.text())),
                 }
             }
+            // `<(level == 1) & (elite == true)>`: an alternative.
+            crol_syntax::ast::Selector::Variant(variant) => {
+                let alternative = || {
+                    format!(
+                        "`{text}`: an alternative is written `<(level == 1) & (elite == true)>`, a value for each parameter"
+                    )
+                };
+                let mut conditions = variant.conditions();
+                let (Some(condition), None) = (conditions.next(), conditions.next()) else {
+                    return Err(alternative());
+                };
+                let mut values = Vec::new();
+                alternative_values(&condition, &mut values).ok_or_else(alternative)?;
+                PathStep::Alternative(values)
+            }
             _ => return Err(invalid()),
         });
     }
     Ok((key, path))
+}
+
+/// The values of an alternative written as a condition:
+/// `(level == 1) & (elite == true)`.
+fn alternative_values(
+    condition: &crol_syntax::ast::Condition,
+    out: &mut Vec<(String, ParamValue)>,
+) -> Option<()> {
+    use crol_syntax::ast::{CompareOp, CondOp, Condition, Expr};
+    match condition {
+        Condition::Binary(binary) if binary.op()? == CondOp::And => {
+            alternative_values(&binary.lhs()?, out)?;
+            alternative_values(&binary.rhs()?, out)
+        }
+        Condition::Compare(compare) if compare.op()? == CompareOp::Eq => {
+            let Expr::UnitName(name) = compare.lhs()? else {
+                return None;
+            };
+            let name = name.name()?.text().to_owned();
+            let (negative, literal) = match compare.rhs()? {
+                Expr::Literal(literal) => (false, literal),
+                Expr::Prefix(prefix) if !prefix.is_not() => match prefix.operand()? {
+                    Expr::Literal(literal) => (true, literal),
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            let token = literal.token()?;
+            let value = match token.kind() {
+                crol_syntax::SyntaxKind::INT => {
+                    ParamValue::Int(literal::int(token.text(), negative).ok()?)
+                }
+                crol_syntax::SyntaxKind::STRING | crol_syntax::SyntaxKind::RAW_STRING
+                    if !negative =>
+                {
+                    ParamValue::Str(literal::string(token.text()).into())
+                }
+                crol_syntax::SyntaxKind::TRUE_KW if !negative => ParamValue::Bool(true),
+                crol_syntax::SyntaxKind::FALSE_KW if !negative => ParamValue::Bool(false),
+                _ => return None,
+            };
+            out.push((name, value));
+            Some(())
+        }
+        Condition::Paren(paren) => alternative_values(&paren.inner()?, out),
+        _ => None,
+    }
 }
 
 /// The operations that produced the value at `path` (`web.limits.cpu`) in

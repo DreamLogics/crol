@@ -193,6 +193,7 @@ fn is_expr(kind: SyntaxKind) -> bool {
             | ID_EXPR
             | REFERENCE
             | CONSTANT
+            | RESOLVABLE
             | BLOCK
             | LIST_EXPR
             | TUPLE_EXPR
@@ -601,6 +602,16 @@ impl Formatter {
                 });
                 rendered + separator(base.as_ref(), &selectors) + &selectors
             }
+            // The header stays on one line; the body breaks as it would
+            // anywhere.
+            RESOLVABLE => {
+                let header = self.header(node) + " -> ";
+                let body = child_node(node, is_expr);
+                let body = body.map_or_else(String::new, |body| {
+                    self.render(&body, indent, col + width(&header), trailing)
+                });
+                header + &body
+            }
             _ => self.flat(node).unwrap_or_else(|| node.text().to_string()),
         }
     }
@@ -616,6 +627,10 @@ impl Formatter {
             }
             PREFIX_EXPR | PAREN_EXPR => 1 + first(self),
             PATH_EXPR | BINARY_EXPR => first(self),
+            RESOLVABLE => {
+                let body = child_node(node, is_expr);
+                width(&self.header(node)) + 4 + body.map_or(0, |b| self.opening_width(&b))
+            }
             _ => self.flat(node).map_or(1, |s| first_line_width(&s)),
         }
     }
@@ -642,6 +657,10 @@ impl Formatter {
                 let base = node.children().next()?;
                 let selectors = self.selectors(node);
                 self.flat(&base)? + separator(Some(&base), &selectors) + &selectors
+            }
+            RESOLVABLE => {
+                let body = self.flat(&child_node(node, is_expr)?)?;
+                format!("{} -> {body}", self.header(node))
             }
             BINARY_EXPR => {
                 let mut operands = node.children();
@@ -670,6 +689,29 @@ impl Formatter {
             ATTRIBUTE => self.attribute(node),
             _ => node.text().to_string(),
         })
+    }
+
+    /// A resolvable's header: `\level in 0..3 | 5, elite`.
+    fn header(&self, node: &SyntaxNode) -> String {
+        let params: Vec<String> = node
+            .children()
+            .filter(|n| n.kind() == PARAM)
+            .map(|param| {
+                let name =
+                    child_token(&param, &[IDENT]).map_or_else(String::new, |t| t.to_string());
+                let alts: Vec<String> = param
+                    .children()
+                    .filter(|n| n.kind() == PARAM_ALT)
+                    .map(|alt| significant_tokens(&alt).map(|t| t.to_string()).collect())
+                    .collect();
+                if child_token(&param, &[IN_KW]).is_some() {
+                    format!("{name} in {}", alts.join(" | "))
+                } else {
+                    name
+                }
+            })
+            .collect();
+        format!("\\{}", params.join(", "))
     }
 
     fn binary_op(&self, node: &SyntaxNode) -> String {
@@ -812,6 +854,20 @@ impl Formatter {
                     .next()
                     .map_or_else(String::new, |c| self.condition(&c));
                 format!("{lhs} {op} {rhs}")
+            }
+            COND_COMPARE => {
+                let op: String = significant_tokens(condition)
+                    .filter(|t| matches!(t.kind(), L_ANGLE | R_ANGLE | EQ | BANG))
+                    .map(|t| t.to_string())
+                    .collect();
+                let operand = |node: Option<SyntaxNode>| {
+                    node.map_or_else(String::new, |n| {
+                        self.flat(&n).unwrap_or_else(|| n.text().to_string())
+                    })
+                };
+                let lhs = operand(children.next());
+                let rhs = operand(children.next());
+                format!("({lhs} {op} {rhs})")
             }
             _ => significant_tokens(condition)
                 .map(|t| t.to_string())

@@ -256,19 +256,35 @@ static bool skip_accessor(TSLexer *lexer) {
   return true;
 }
 
-// `<condition>`, at `<`.
+// `<condition>`, at `<`. In parentheses, a condition may hold a comparison,
+// `(level >= 1)`, with literals, constants and arithmetic (SPEC.md 6.8), so
+// only a `>` outside them ends it.
 static bool skip_variant(TSLexer *lexer) {
   advance(lexer);
+  unsigned depth = 0;
   for (;;) {
     if (!skip_inline_trivia(lexer)) return false;
     int32_t c = lexer->lookahead;
-    if (c == '>') {
+    if (c == '>' && depth == 0) {
       advance(lexer);
       return true;
     }
     if (is_identifier_char(c)) {
-      skip_word(lexer);
-    } else if (c == '!' || c == '&' || c == '|' || c == '^' || c == '+' || c == '(' || c == ')') {
+      if (!skip_word_or_raw_string(lexer)) return false;
+    } else if (c == '(') {
+      depth++;
+      advance(lexer);
+    } else if (c == ')') {
+      if (depth > 0) depth--;
+      advance(lexer);
+    } else if (c == '!' || c == '&' || c == '|' || c == '^' || c == '+') {
+      advance(lexer);
+    } else if (depth == 0) {
+      return false;
+    } else if (c == '"') {
+      if (!skip_string(lexer)) return false;
+    } else if (c == '<' || c == '>' || c == '=' || c == '-' || c == '*' || c == '/' ||
+               c == '%' || c == '$' || c == '.' || c == '\'') {
       advance(lexer);
     } else {
       return false;

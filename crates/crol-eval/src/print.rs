@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use crol_syntax::format::{FormatConfig, format};
 
 use crate::eval::ContextData;
-use crate::value::{Key, Keyed, Value, ValueKind, format_float, quote, quote_char};
+use crate::value::{Key, Keyed, Resolvable, Value, ValueKind, format_float, quote, quote_char};
 use crate::variants::Variants;
 
 /// Writes a value as a value-mode document, formatted. A keyed value without
@@ -89,10 +89,7 @@ fn all_contexts(
         _ => &empty,
     };
     for (key, value) in &keyed.entries {
-        write_attrs(&mut text, value);
-        write_key(&mut text, key);
-        text.push_str(": ");
-        write_value(&mut text, value, None);
+        write_entry(&mut text, key, value, None);
         text.push_str(",\n");
     }
     if removed {
@@ -124,12 +121,7 @@ fn all_contexts(
                     body.push('-');
                     write_key(&mut body, key);
                 }
-                Some(value) => {
-                    write_attrs(&mut body, value);
-                    write_key(&mut body, key);
-                    body.push_str(": ");
-                    write_value(&mut body, value, None);
-                }
+                Some(value) => write_entry(&mut body, key, value, None),
             }
             body.push_str(",\n");
         }
@@ -215,10 +207,7 @@ fn write_value(out: &mut String, value: &Value, note: Note<'_>) {
             };
             for (key, value) in &keyed.entries {
                 separator(out, &mut after_entry);
-                write_attrs(out, value);
-                write_key(out, key);
-                out.push_str(": ");
-                write_value(out, value, note);
+                write_entry(out, key, value, note);
                 // A note is a comment after the entry, which breaks the block.
                 if let Some(text) = note.and_then(|note| note(value)) {
                     let _ = writeln!(out, ", // {text}");
@@ -239,7 +228,135 @@ fn write_value(out: &mut String, value: &Value, note: Note<'_>) {
             }
             out.push('}');
         }
+        // Keyed alternatives are written as the first, with what the others
+        // change as entries under conditions in it. Others are the field of
+        // a block that each alternative sets: `{ v: 1, ^v<(l == 1)>: 2 }.v`.
+        ValueKind::Resolvable(resolvable) => {
+            out.push_str(&resolvable.header());
+            out.push_str(" -> ");
+            if !write_keyed_alternatives(out, resolvable, note) {
+                write_other_alternatives(out, resolvable, note);
+            }
+        }
     }
+}
+
+/// Whether every alternative of `resolvable` is a keyed value with the
+/// first one's type name and flags, so that the others can be written as
+/// changes to it.
+fn alternatives_are_keyed(resolvable: &Resolvable) -> bool {
+    let Some(ValueKind::Keyed(first)) = resolvable.values.first().map(|v| &v.kind) else {
+        return false;
+    };
+    resolvable.values.iter().all(|value| match &value.kind {
+        ValueKind::Keyed(keyed) => {
+            keyed.name == first.name
+                && keyed.defaults == first.defaults
+                && keyed.scope == first.scope
+                && keyed.defaulted == first.defaulted
+        }
+        _ => false,
+    })
+}
+
+/// Writes alternatives as a field of a block, which those that differ from
+/// the first set under their conditions; only the first, if all are one.
+fn write_other_alternatives(out: &mut String, resolvable: &Resolvable, note: Note<'_>) {
+    let Some(&first) = resolvable.alternatives.first() else {
+        out.push_str("()");
+        return;
+    };
+    if resolvable.values.len() == 1 {
+        write_value(out, &resolvable.values[first], note);
+        return;
+    }
+    out.push_str("{ v: ");
+    write_value(out, &resolvable.values[first], note);
+    for (values, &index) in resolvable.keys().iter().zip(&resolvable.alternatives) {
+        if index == first {
+            continue;
+        }
+        let _ = write!(out, ", ^v<{}>: ", alternative_condition(resolvable, values));
+        write_value(out, &resolvable.values[index], note);
+    }
+    out.push_str(" }.v");
+}
+
+/// Writes keyed alternatives as the first one, with each other one's
+/// changes in it: `^field<(level == 1)>: value` and `-field<(level == 1)>`.
+fn write_keyed_alternatives(out: &mut String, resolvable: &Resolvable, note: Note<'_>) -> bool {
+    if !alternatives_are_keyed(resolvable) {
+        return false;
+    }
+    let Some(&first) = resolvable.alternatives.first() else {
+        return false;
+    };
+    let ValueKind::Keyed(base) = &resolvable.values[first].kind else {
+        return false;
+    };
+    let mut changes = String::new();
+    for (values, &index) in resolvable.keys().iter().zip(&resolvable.alternatives) {
+        if index == first {
+            continue;
+        }
+        let ValueKind::Keyed(keyed) = &resolvable.values[index].kind else {
+            return false;
+        };
+        let condition = alternative_condition(resolvable, values);
+        for (key, value) in &keyed.entries {
+            if base.entries.get(key).is_some_and(|v| v.identical(value)) {
+                continue;
+            }
+            changes.push_str(", ^");
+            write_key(&mut changes, key);
+            let _ = write!(changes, "<{condition}>: ");
+            write_value(&mut changes, value, note);
+        }
+        for key in base.entries.keys() {
+            if !keyed.entries.contains_key(key) {
+                changes.push_str(", -");
+                write_key(&mut changes, key);
+                let _ = write!(changes, "<{condition}>");
+            }
+        }
+    }
+    let mut first_text = String::new();
+    write_value(&mut first_text, &resolvable.values[first], note);
+    // The changes go before the closing brace.
+    match first_text.strip_suffix('}') {
+        Some(open) if !changes.is_empty() => {
+            let open = open.trim_end();
+            out.push_str(open);
+            if open.ends_with('{') {
+                out.push_str(&changes[2..]);
+            } else {
+                out.push_str(&changes);
+            }
+            out.push('}');
+        }
+        _ => out.push_str(&first_text),
+    }
+    true
+}
+
+/// Writes `key: value`.
+fn write_entry(out: &mut String, key: &Key, value: &Value, note: Note<'_>) {
+    write_attrs(out, value);
+    write_key(out, key);
+    out.push_str(": ");
+    write_value(out, value, note);
+}
+
+/// The condition that holds in one alternative of a resolvable only:
+/// `(level == 1) & (elite == true)`.
+pub fn alternative_condition(resolvable: &Resolvable, values: &[crate::ParamValue]) -> String {
+    let parts: Vec<String> = resolvable
+        .params
+        .iter()
+        .zip(values)
+        .map(|(param, value)| format!("({} == {value})", param.name))
+        .collect();
+    parts.join(" & ")
 }
 
 /// `#[scope]` before an entry whose value has the scope flag (`SPEC.md`

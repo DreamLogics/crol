@@ -11,18 +11,20 @@ use lsp_types::{
 use crate::convert::{self, Encoding};
 
 /// The token types, in legend order.
-const TYPES: [SemanticTokenType; 5] = [
+const TYPES: [SemanticTokenType; 6] = [
     SemanticTokenType::PROPERTY,
     SemanticTokenType::TYPE,
     SemanticTokenType::ENUM_MEMBER,
     SemanticTokenType::VARIABLE,
     SemanticTokenType::KEYWORD,
+    SemanticTokenType::PARAMETER,
 ];
 const KEY: u32 = 0;
 const TYPE: u32 = 1;
 const VARIANT: u32 = 2;
 const BIND: u32 = 3;
 const REFERENCE: u32 = 4;
+const PARAMETER: u32 = 5;
 
 /// The modifiers, as bits in legend order. `early` is `&`, the value below;
 /// `late` every other reference (`SPEC.md` 7.3); `readonly` a constant the
@@ -163,6 +165,32 @@ fn classify(node: &SyntaxNode, found: &mut Vec<(TextRange, u32, u32)>) {
             REFERENCE,
             0,
         ),
+        // A resolvable's parameter, where it is declared and compared
+        // (`SPEC.md` 6.8).
+        SyntaxKind::PARAM => push(
+            ast::Param::cast(node.clone()).and_then(|p| p.name()),
+            PARAMETER,
+            DECLARATION,
+        ),
+        SyntaxKind::UNIT_NAME
+            if node
+                .ancestors()
+                .any(|n| n.kind() == SyntaxKind::COND_COMPARE) =>
+        {
+            push(
+                ast::UnitName::cast(node.clone()).and_then(|u| u.name()),
+                PARAMETER,
+                0,
+            )
+        }
+        SyntaxKind::COND_NAME => {
+            let name = ast::CondName::cast(node.clone()).and_then(|n| n.name());
+            if let Some(name) = name
+                && crate::params::of_token(&name).is_some()
+            {
+                push(Some(name), PARAMETER, 0);
+            }
+        }
         SyntaxKind::UNIT_NAME => push(
             ast::UnitName::cast(node.clone()).and_then(|u| u.name()),
             VARIANT,
@@ -184,6 +212,11 @@ fn classify(node: &SyntaxNode, found: &mut Vec<(TextRange, u32, u32)>) {
             };
             let (kind, modifiers) = match reference.kind() {
                 ast::ReferenceKind::Below => (REFERENCE, EARLY),
+                ast::ReferenceKind::Bind(name)
+                    if matches!(crate::params::of_token(&name), Some(Some(_))) =>
+                {
+                    (PARAMETER, 0)
+                }
                 ast::ReferenceKind::Bind(_) => (BIND, LATE),
                 ast::ReferenceKind::Default => (REFERENCE, 0),
                 _ => (REFERENCE, LATE),

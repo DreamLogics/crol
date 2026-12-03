@@ -24,6 +24,7 @@ mod docs;
 mod features;
 mod hints;
 mod navigate;
+mod params;
 mod place;
 mod remote;
 mod rename;

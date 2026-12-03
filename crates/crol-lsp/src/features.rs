@@ -393,7 +393,7 @@ fn from_root(mut path: Vec<PathStep>) -> Option<(String, Vec<PathStep>)> {
     let key = match path.remove(0) {
         PathStep::Field(key) => key,
         PathStep::Accessor(key) => key.to_string(),
-        PathStep::Element(_) => return None,
+        PathStep::Element(_) | PathStep::Alternative(_) => return None,
     };
     Some((key, path))
 }
@@ -552,6 +552,13 @@ pub(crate) fn describe_path(key: &str, path: &[PathStep]) -> String {
             PathStep::Field(name) => out.push_str(&format!("[{}]", crol_eval::quote(name))),
             PathStep::Element(i) => out.push_str(&format!(".{i}")),
             PathStep::Accessor(i) => out.push_str(&format!("[{i}]")),
+            PathStep::Alternative(values) => {
+                let parts: Vec<String> = values
+                    .iter()
+                    .map(|(name, value)| format!("({name} == {value})"))
+                    .collect();
+                out.push_str(&format!("<{}>", parts.join(" & ")));
+            }
         }
     }
     out
@@ -689,6 +696,17 @@ pub(crate) fn hover(
     let (_, token) = token_at(text, position, encoding)?;
     if let Some(hover) = macro_hover(&token, text, encoding) {
         return Some(hover);
+    }
+    // A resolvable's parameter (`SPEC.md` 6.8): its values.
+    if let Some(param) = crate::params::of_token(&token) {
+        let index = LineIndex::new(text);
+        return Some(Hover {
+            contents: HoverContents::Markup(MarkupContent {
+                kind: MarkupKind::Markdown,
+                value: crate::params::about(token.text(), param.as_ref()),
+            }),
+            range: Some(convert::range(text, &index, token.text_range(), encoding)),
+        });
     }
     let path = convert::uri_to_path(uri)?;
     let file = snapshot.file_of(&path)?;
@@ -929,6 +947,7 @@ pub(crate) fn data_path(root: &Value, key: &str, steps: &[PathStep]) -> Option<c
                 crol::DataStep::Index(usize::try_from(*i).ok()?)
             }
             (PathStep::Accessor(i), _) => crol::DataStep::Key(Key::Int(*i)),
+            (PathStep::Alternative(_), _) => continue,
         };
         out.push(next);
         value = crol::DataPath::new(out.clone()).value_in(root)?;
@@ -950,6 +969,7 @@ pub(crate) fn data_path_lenient(root: &Value, steps: &[PathStep]) -> crol::DataP
                 crol::DataStep::Index(usize::try_from(*i).unwrap_or(usize::MAX))
             }
             (PathStep::Accessor(i), _) => crol::DataStep::Key(Key::Int(*i)),
+            (PathStep::Alternative(_), _) => continue,
         };
         out.push(next);
         value = value.and_then(|_| crol::DataPath::new(out.clone()).value_in(root));

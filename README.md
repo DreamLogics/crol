@@ -90,7 +90,7 @@ Make sure you add `crol` and `serde` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-crol = "0.4"
+crol = "0.5"
 serde = { version = "1", features = ["derive"] }
 ```
 

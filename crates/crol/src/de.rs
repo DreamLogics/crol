@@ -17,6 +17,7 @@ use crate::error::Error;
 use crate::id::{ID_TOKEN, Id, IdUse};
 use crate::id_or::{ID_OR_KEY, ID_OR_TOKEN};
 use crate::raw::RAW_TOKEN;
+use crate::resolvable::{ParamDeserializer, RESOLVABLE_TOKEN, describe_alternative};
 use crate::resolve::{DataPath, DataStep, Resolver};
 use crate::schema::{Field, SchemaFile, TypeDef, VariantShape};
 
@@ -244,6 +245,8 @@ enum PathNode {
     Root,
     Key(Rc<PathNode>, Key),
     Index(Rc<PathNode>, usize),
+    /// An alternative of a resolvable: `level = 2, elite = true`.
+    Alternative(Rc<PathNode>, String),
 }
 
 fn describe(path: &PathNode) -> String {
@@ -252,6 +255,10 @@ fn describe(path: &PathNode) -> String {
     loop {
         match node {
             PathNode::Root => break,
+            PathNode::Alternative(parent, alternative) => {
+                parts.push(format!(" ({alternative})"));
+                node = parent;
+            }
             PathNode::Key(parent, key) => {
                 parts.push(match key {
                     Key::Str(s) if key.is_identifier() => format!(".{s}"),
@@ -314,7 +321,7 @@ impl<'a> ValueDeserializer<'a> {
             (PathNode::Key(_, key), _) => DataStep::Key(key.clone()),
             (PathNode::Index(_, i), ValueKind::List(_)) => DataStep::Index(*i),
             (PathNode::Index(_, i), _) => DataStep::Element(*i),
-            (PathNode::Root, _) => DataStep::Element(0),
+            (PathNode::Root | PathNode::Alternative(..), _) => DataStep::Element(0),
         };
         ValueDeserializer {
             value,
@@ -581,6 +588,18 @@ impl<'a> de::Deserializer<'a> for ValueDeserializer<'a> {
                 visitor.visit_map(&mut access)
             }
             ValueKind::Keyed(keyed) => return self.map(keyed, visitor),
+            // A map from each key to its value, a tuple key as a list, as
+            // other formats have it (`SPEC.md` 10.8).
+            ValueKind::Resolvable(resolvable) => {
+                return visitor
+                    .visit_map(ResolvableMap {
+                        parent: &self,
+                        resolvable,
+                        keys: resolvable.keys().into_iter(),
+                        index: 0,
+                    })
+                    .map_err(|e| self.attach(e));
+            }
         };
         result.map_err(|e| self.attach(e))
     }
@@ -751,6 +770,17 @@ impl<'a> de::Deserializer<'a> for ValueDeserializer<'a> {
             };
             return visitor.visit_some(inner).map_err(|e| self.attach(e));
         }
+        if name == RESOLVABLE_TOKEN {
+            let ValueKind::Resolvable(resolvable) = &self.value.kind else {
+                return Err(self.expected("a resolvable (`\\params -> value`)"));
+            };
+            let mut parts = ResolvableParts {
+                parent: &self,
+                resolvable,
+                next: 0,
+            };
+            return visitor.visit_seq(&mut parts).map_err(|e| self.attach(e));
+        }
         if name == ID_TOKEN {
             let ValueKind::Id(id) = &self.value.kind else {
                 return Err(self.expected("an id (`@name`)"));
@@ -879,6 +909,189 @@ impl<'a> de::Deserializer<'a> for ValueDeserializer<'a> {
     }
 }
 
+/// A resolvable's parts, as `Resolvable` reads them: the names, the
+/// domains, each alternative's key, the distinct values and each
+/// alternative's index into them.
+struct ResolvableParts<'p, 'a> {
+    parent: &'p ValueDeserializer<'a>,
+    resolvable: &'a crol_eval::Resolvable,
+    next: usize,
+}
+
+impl<'a> SeqAccess<'a> for ResolvableParts<'_, 'a> {
+    type Error = Error;
+
+    fn next_element_seed<T: DeserializeSeed<'a>>(
+        &mut self,
+        seed: T,
+    ) -> Result<Option<T::Value>, Error> {
+        let resolvable = self.resolvable;
+        let part = self.next;
+        self.next += 1;
+        let names = || resolvable.params.iter().map(|p| &*p.name);
+        Ok(Some(match part {
+            0 => seed.deserialize(de::value::SeqDeserializer::new(names()))?,
+            1 => seed.deserialize(Domains(resolvable))?,
+            2 => seed.deserialize(Keys(resolvable))?,
+            3 => seed.deserialize(Alternatives {
+                parent: self.parent,
+                resolvable,
+            })?,
+            4 => seed.deserialize(de::value::SeqDeserializer::new(
+                resolvable.alternatives.iter().map(|&i| i as u64),
+            ))?,
+            _ => return Ok(None),
+        }))
+    }
+}
+
+/// Each parameter's values.
+struct Domains<'a>(&'a crol_eval::Resolvable);
+
+impl<'de> de::Deserializer<'de> for Domains<'_> {
+    type Error = Error;
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        visitor.visit_seq(de::value::SeqDeserializer::new(
+            self.0.params.iter().map(|p| Domain(&p.values)),
+        ))
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+        bytes byte_buf option unit unit_struct newtype_struct seq tuple
+        tuple_struct map struct enum identifier ignored_any
+    }
+}
+
+struct Domain<'a>(&'a [crol_eval::ParamValue]);
+
+impl<'de> de::IntoDeserializer<'de, Error> for Domain<'_> {
+    type Deserializer = Self;
+
+    fn into_deserializer(self) -> Self {
+        self
+    }
+}
+
+impl<'de> de::Deserializer<'de> for Domain<'_> {
+    type Error = Error;
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        visitor.visit_seq(de::value::SeqDeserializer::new(
+            self.0.iter().map(ParamDeserializer),
+        ))
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+        bytes byte_buf option unit unit_struct newtype_struct seq tuple
+        tuple_struct map struct enum identifier ignored_any
+    }
+}
+
+/// Each alternative's key: the value of its one parameter, or a tuple of
+/// them in header order.
+struct Keys<'a>(&'a crol_eval::Resolvable);
+
+impl<'de> de::Deserializer<'de> for Keys<'_> {
+    type Error = Error;
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        visitor.visit_seq(KeySeq {
+            resolvable: self.0,
+            keys: self.0.keys().into_iter(),
+        })
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+        bytes byte_buf option unit unit_struct newtype_struct seq tuple
+        tuple_struct map struct enum identifier ignored_any
+    }
+}
+
+struct KeySeq<'a> {
+    resolvable: &'a crol_eval::Resolvable,
+    keys: std::vec::IntoIter<Vec<crol_eval::ParamValue>>,
+}
+
+impl<'de> SeqAccess<'de> for KeySeq<'_> {
+    type Error = Error;
+
+    fn next_element_seed<T: DeserializeSeed<'de>>(
+        &mut self,
+        seed: T,
+    ) -> Result<Option<T::Value>, Error> {
+        let Some(key) = self.keys.next() else {
+            return Ok(None);
+        };
+        let result = match key.as_slice() {
+            [one] => seed.deserialize(ParamDeserializer(one)),
+            many => seed.deserialize(de::value::SeqDeserializer::new(
+                many.iter().map(ParamDeserializer),
+            )),
+        };
+        result.map(Some).map_err(|e| {
+            let alternative = describe_alternative(&self.resolvable.params, &key);
+            Error::new(format!(
+                "the alternative ({alternative}) does not fit the key's type: {}",
+                e.message()
+            ))
+        })
+    }
+}
+
+/// The distinct values, each deserialized where its first alternative is.
+struct Alternatives<'p, 'a> {
+    parent: &'p ValueDeserializer<'a>,
+    resolvable: &'a crol_eval::Resolvable,
+}
+
+impl<'de> de::Deserializer<'de> for Alternatives<'_, 'de> {
+    type Error = Error;
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        let keys = self.resolvable.keys();
+        let mut first = vec![0; self.resolvable.values.len()];
+        for (alternative, &index) in self.resolvable.alternatives.iter().enumerate().rev() {
+            first[index] = alternative;
+        }
+        let deserializers: Vec<ValueDeserializer<'de>> = self
+            .resolvable
+            .values
+            .iter()
+            .zip(first)
+            .map(|(value, alternative)| ValueDeserializer {
+                value,
+                context: self.parent.context,
+                path: Rc::new(PathNode::Alternative(
+                    self.parent.path.clone(),
+                    describe_alternative(&self.resolvable.params, &keys[alternative]),
+                )),
+                // An alternative is where the resolvable is.
+                place: self.parent.place.clone(),
+                names: TypeNames::default(),
+            })
+            .collect();
+        visitor.visit_seq(de::value::SeqDeserializer::new(deserializers.into_iter()))
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+        bytes byte_buf option unit unit_struct newtype_struct seq tuple
+        tuple_struct map struct enum identifier ignored_any
+    }
+}
+
+impl<'a> de::IntoDeserializer<'a, Error> for ValueDeserializer<'a> {
+    type Deserializer = Self;
+
+    fn into_deserializer(self) -> Self {
+        self
+    }
+}
+
 struct SeqDeserializer<'p, 'a> {
     parent: &'p ValueDeserializer<'a>,
     elements: std::iter::Enumerate<std::slice::Iter<'a, Value>>,
@@ -942,6 +1155,52 @@ impl<'a> MapAccess<'a> for MapDeserializer<'_, 'a> {
 
     fn size_hint(&self) -> Option<usize> {
         Some(self.entries.len())
+    }
+}
+
+/// A resolvable in `deserialize_any`: a map from each key to its value.
+struct ResolvableMap<'p, 'a> {
+    parent: &'p ValueDeserializer<'a>,
+    resolvable: &'a crol_eval::Resolvable,
+    keys: std::vec::IntoIter<Vec<crol_eval::ParamValue>>,
+    index: usize,
+}
+
+impl<'a> MapAccess<'a> for ResolvableMap<'_, 'a> {
+    type Error = Error;
+
+    fn next_key_seed<K: DeserializeSeed<'a>>(
+        &mut self,
+        seed: K,
+    ) -> Result<Option<K::Value>, Error> {
+        let Some(key) = self.keys.next() else {
+            return Ok(None);
+        };
+        match key.as_slice() {
+            [one] => seed.deserialize(ParamDeserializer(one)),
+            many => seed.deserialize(de::value::SeqDeserializer::new(
+                many.iter().map(ParamDeserializer),
+            )),
+        }
+        .map(Some)
+    }
+
+    fn next_value_seed<V: DeserializeSeed<'a>>(&mut self, seed: V) -> Result<V::Value, Error> {
+        let resolvable = self.resolvable;
+        let alternative = self.index;
+        self.index += 1;
+        let keys = resolvable.keys();
+        let value = &resolvable.values[resolvable.alternatives[alternative]];
+        seed.deserialize(ValueDeserializer {
+            value,
+            context: self.parent.context,
+            path: Rc::new(PathNode::Alternative(
+                self.parent.path.clone(),
+                describe_alternative(&resolvable.params, &keys[alternative]),
+            )),
+            place: self.parent.place.clone(),
+            names: TypeNames::default(),
+        })
     }
 }
 

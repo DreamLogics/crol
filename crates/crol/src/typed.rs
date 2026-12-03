@@ -220,6 +220,7 @@ pub fn rust_type(schema: &SchemaFile, ty: &TypeExpr) -> String {
         TypeExpr::Bytes => "bytes".to_owned(),
         TypeExpr::Id(_) => "Id".to_owned(),
         TypeExpr::IdOr(_, t) => format!("IdOr<{}>", inner(t)),
+        TypeExpr::Resolvable(k, t) => format!("Resolvable<{}, {}>", inner(k), inner(t)),
         TypeExpr::Option(t) => format!("Option<{}>", inner(t)),
         TypeExpr::List(t) => format!("Vec<{}>", inner(t)),
         TypeExpr::Set(t) => format!("Set<{}>", inner(t)),
@@ -476,6 +477,9 @@ fn builtin(
         ["crol", "IdOr"] => {
             arity(1, "crol::IdOr").map(|()| Some(TypeExpr::IdOr(Vec::new(), arg(0))))
         }
+        ["crol", "Resolvable"] => {
+            arity(2, "crol::Resolvable").map(|()| Some(TypeExpr::Resolvable(arg(0), arg(1))))
+        }
         ["crol", "Value"] => scalar(TypeExpr::Any, "crol::Value"),
         [name] => {
             let name = *name;
@@ -521,9 +525,10 @@ fn step_type(
     }
     match (ty, kind) {
         // A path goes into a value written in place, never through an id.
-        (TypeExpr::Option(inner) | TypeExpr::IdOr(_, inner), _) => {
-            step_type(schema, inner, kind, depth + 1)
-        }
+        (
+            TypeExpr::Option(inner) | TypeExpr::IdOr(_, inner) | TypeExpr::Resolvable(_, inner),
+            _,
+        ) => step_type(schema, inner, kind, depth + 1),
         (TypeExpr::Named(path), _) => match schema.get(path)? {
             TypeDef::Struct { fields, .. } => step_fields(schema, fields, kind, depth),
             TypeDef::TupleStruct { fields, .. } => match kind {
@@ -601,7 +606,9 @@ fn offers(schema: &SchemaFile, ty: &TypeExpr, out: &mut Vec<TypeStepOffer>, dept
         return;
     }
     match ty {
-        TypeExpr::Option(inner) | TypeExpr::IdOr(_, inner) => offers(schema, inner, out, depth + 1),
+        TypeExpr::Option(inner) | TypeExpr::IdOr(_, inner) | TypeExpr::Resolvable(_, inner) => {
+            offers(schema, inner, out, depth + 1)
+        }
         TypeExpr::Named(path) => match schema.get(path) {
             Some(TypeDef::Struct { fields, .. }) => field_offers(schema, fields, out, depth),
             Some(TypeDef::TupleStruct { fields, .. }) => index_offers(fields, out),
@@ -809,6 +816,8 @@ impl<'s> ValueChecker<'s> {
             TypeExpr::U128 => int(0, i128::MAX),
             TypeExpr::F32 | TypeExpr::F64 => matches!(w, Written::Float | Written::Int(_)),
             TypeExpr::Id(_) => matches!(w, Written::Id),
+            // Its alternatives are evaluated, not written.
+            TypeExpr::Resolvable(..) => true,
             // An id fits; anything else is the value written in place.
             TypeExpr::IdOr(_, inner) => {
                 if !matches!(w, Written::Id) {
@@ -1442,9 +1451,10 @@ fn data_step(
         return None;
     }
     match (ty, step) {
-        (TypeExpr::Option(inner) | TypeExpr::IdOr(_, inner), _) => {
-            data_step(schema, inner, step, depth + 1)
-        }
+        (
+            TypeExpr::Option(inner) | TypeExpr::IdOr(_, inner) | TypeExpr::Resolvable(_, inner),
+            _,
+        ) => data_step(schema, inner, step, depth + 1),
         (TypeExpr::Named(path), _) => match schema.get(path)? {
             TypeDef::Struct { fields, .. } => match step {
                 DataStep::Field(name) => data_fields(schema, fields, name, depth),
@@ -1498,7 +1508,7 @@ fn named_in<'s>(
         return None;
     }
     match ty {
-        TypeExpr::Option(inner) | TypeExpr::IdOr(_, inner) => {
+        TypeExpr::Option(inner) | TypeExpr::IdOr(_, inner) | TypeExpr::Resolvable(_, inner) => {
             named_in(schema, inner, name, depth + 1)
         }
         TypeExpr::Named(path) => match schema.get(path)? {
@@ -1537,7 +1547,7 @@ fn payload(
     }
     match ty {
         TypeExpr::Option(inner) if name == "Some" => (index == 0).then(|| (**inner).clone()),
-        TypeExpr::Option(inner) | TypeExpr::IdOr(_, inner) => {
+        TypeExpr::Option(inner) | TypeExpr::IdOr(_, inner) | TypeExpr::Resolvable(_, inner) => {
             payload(schema, inner, name, index, depth + 1)
         }
         TypeExpr::Named(path) => match schema.get(path)? {
@@ -1574,7 +1584,9 @@ fn plain<'a>(schema: &'a SchemaFile, mut ty: &'a TypeExpr) -> &'a TypeExpr {
     for _ in 0..MAX_DEPTH {
         ty = match ty {
             // A template is a value, never an id.
-            TypeExpr::Option(inner) | TypeExpr::IdOr(_, inner) => inner,
+            TypeExpr::Option(inner) | TypeExpr::IdOr(_, inner) | TypeExpr::Resolvable(_, inner) => {
+                inner
+            }
             TypeExpr::Named(path) => match schema.get(path) {
                 Some(TypeDef::Newtype { inner, .. } | TypeDef::Transparent { inner, .. }) => inner,
                 _ => break,

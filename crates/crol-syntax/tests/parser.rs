@@ -1454,3 +1454,499 @@ fn a_constant_as_a_key_on_its_own_line() {
         ["a key cannot be a constant: keys are fixed when a document is read (SPEC.md 6.1.4)"]
     );
 }
+
+#[test]
+fn resolvables() {
+    check(
+        "+a: \\level in 0..3 | 5, kind in \"x\" | \"y\", elite -> Unit { hp: &level * 2, n<(level >= 1) & elite>: 1 },",
+        expect![[r#"
+            DOCUMENT@0..104
+              ENTRY@0..103
+                PLUS@0..1 "+"
+                TARGET@1..2
+                  KEY@1..2
+                    IDENT@1..2 "a"
+                COLON@2..3 ":"
+                WHITESPACE@3..4 " "
+                RESOLVABLE@4..103
+                  BACKSLASH@4..5 "\\"
+                  PARAM@5..22
+                    IDENT@5..10 "level"
+                    WHITESPACE@10..11 " "
+                    IN_KW@11..13 "in"
+                    WHITESPACE@13..14 " "
+                    PARAM_ALT@14..18
+                      INT@14..15 "0"
+                      DOT2@15..17 ".."
+                      INT@17..18 "3"
+                    WHITESPACE@18..19 " "
+                    PIPE@19..20 "|"
+                    WHITESPACE@20..21 " "
+                    PARAM_ALT@21..22
+                      INT@21..22 "5"
+                  COMMA@22..23 ","
+                  WHITESPACE@23..24 " "
+                  PARAM@24..41
+                    IDENT@24..28 "kind"
+                    WHITESPACE@28..29 " "
+                    IN_KW@29..31 "in"
+                    WHITESPACE@31..32 " "
+                    PARAM_ALT@32..35
+                      STRING@32..35 "\"x\""
+                    WHITESPACE@35..36 " "
+                    PIPE@36..37 "|"
+                    WHITESPACE@37..38 " "
+                    PARAM_ALT@38..41
+                      STRING@38..41 "\"y\""
+                  COMMA@41..42 ","
+                  WHITESPACE@42..43 " "
+                  PARAM@43..48
+                    IDENT@43..48 "elite"
+                  WHITESPACE@48..49 " "
+                  ARROW@49..51 "->"
+                  WHITESPACE@51..52 " "
+                  BLOCK@52..103
+                    IDENT@52..56 "Unit"
+                    WHITESPACE@56..57 " "
+                    L_BRACE@57..58 "{"
+                    WHITESPACE@58..59 " "
+                    ENTRY@59..73
+                      TARGET@59..61
+                        KEY@59..61
+                          IDENT@59..61 "hp"
+                      COLON@61..62 ":"
+                      WHITESPACE@62..63 " "
+                      BINARY_EXPR@63..73
+                        REFERENCE@63..69
+                          AMP@63..64 "&"
+                          IDENT@64..69 "level"
+                        WHITESPACE@69..70 " "
+                        STAR@70..71 "*"
+                        WHITESPACE@71..72 " "
+                        LITERAL@72..73
+                          INT@72..73 "2"
+                    COMMA@73..74 ","
+                    WHITESPACE@74..75 " "
+                    ENTRY@75..101
+                      TARGET@75..98
+                        KEY@75..76
+                          IDENT@75..76 "n"
+                        VARIANT@76..98
+                          L_ANGLE@76..77 "<"
+                          COND_BINARY@77..97
+                            COND_COMPARE@77..89
+                              L_PAREN@77..78 "("
+                              UNIT_NAME@78..83
+                                IDENT@78..83 "level"
+                              WHITESPACE@83..84 " "
+                              R_ANGLE@84..85 ">"
+                              EQ@85..86 "="
+                              WHITESPACE@86..87 " "
+                              LITERAL@87..88
+                                INT@87..88 "1"
+                              R_PAREN@88..89 ")"
+                            WHITESPACE@89..90 " "
+                            AMP@90..91 "&"
+                            WHITESPACE@91..92 " "
+                            COND_NAME@92..97
+                              IDENT@92..97 "elite"
+                          R_ANGLE@97..98 ">"
+                      COLON@98..99 ":"
+                      WHITESPACE@99..100 " "
+                      LITERAL@100..101
+                        INT@100..101 "1"
+                    WHITESPACE@101..102 " "
+                    R_BRACE@102..103 "}"
+              COMMA@103..104 ","
+        "#]],
+    );
+}
+
+#[test]
+fn resolvable_bounds() {
+    check(
+        "a: \\l in 0..=2 | -1..1 | -4, b in true -> 1",
+        expect![[r#"
+            DOCUMENT@0..43
+              ENTRY@0..43
+                TARGET@0..1
+                  KEY@0..1
+                    IDENT@0..1 "a"
+                COLON@1..2 ":"
+                WHITESPACE@2..3 " "
+                RESOLVABLE@3..43
+                  BACKSLASH@3..4 "\\"
+                  PARAM@4..27
+                    IDENT@4..5 "l"
+                    WHITESPACE@5..6 " "
+                    IN_KW@6..8 "in"
+                    WHITESPACE@8..9 " "
+                    PARAM_ALT@9..14
+                      INT@9..10 "0"
+                      DOT2@10..12 ".."
+                      EQ@12..13 "="
+                      INT@13..14 "2"
+                    WHITESPACE@14..15 " "
+                    PIPE@15..16 "|"
+                    WHITESPACE@16..17 " "
+                    PARAM_ALT@17..22
+                      MINUS@17..18 "-"
+                      INT@18..19 "1"
+                      DOT2@19..21 ".."
+                      INT@21..22 "1"
+                    WHITESPACE@22..23 " "
+                    PIPE@23..24 "|"
+                    WHITESPACE@24..25 " "
+                    PARAM_ALT@25..27
+                      MINUS@25..26 "-"
+                      INT@26..27 "4"
+                  COMMA@27..28 ","
+                  WHITESPACE@28..29 " "
+                  PARAM@29..38
+                    IDENT@29..30 "b"
+                    WHITESPACE@30..31 " "
+                    IN_KW@31..33 "in"
+                    WHITESPACE@33..34 " "
+                    PARAM_ALT@34..38
+                      TRUE_KW@34..38 "true"
+                  WHITESPACE@38..39 " "
+                  ARROW@39..41 "->"
+                  WHITESPACE@41..42 " "
+                  LITERAL@42..43
+                    INT@42..43 "1"
+        "#]],
+    );
+}
+
+#[test]
+fn resolvable_errors() {
+    check(
+        "a: \\l in 1.5, m in 'c' -> 1, b: \\ -> 2, c: \\x in 1 2",
+        expect![[r#"
+            DOCUMENT@0..52
+              ENTRY@0..27
+                TARGET@0..1
+                  KEY@0..1
+                    IDENT@0..1 "a"
+                COLON@1..2 ":"
+                WHITESPACE@2..3 " "
+                RESOLVABLE@3..27
+                  BACKSLASH@3..4 "\\"
+                  PARAM@4..12
+                    IDENT@4..5 "l"
+                    WHITESPACE@5..6 " "
+                    IN_KW@6..8 "in"
+                    WHITESPACE@8..9 " "
+                    PARAM_ALT@9..12
+                      FLOAT@9..12 "1.5"
+                  COMMA@12..13 ","
+                  WHITESPACE@13..14 " "
+                  PARAM@14..22
+                    IDENT@14..15 "m"
+                    WHITESPACE@15..16 " "
+                    IN_KW@16..18 "in"
+                    WHITESPACE@18..19 " "
+                    PARAM_ALT@19..22
+                      CHAR@19..22 "'c'"
+                  WHITESPACE@22..23 " "
+                  ARROW@23..25 "->"
+                  WHITESPACE@25..26 " "
+                  LITERAL@26..27
+                    INT@26..27 "1"
+              COMMA@27..28 ","
+              WHITESPACE@28..29 " "
+              ENTRY@29..38
+                TARGET@29..30
+                  KEY@29..30
+                    IDENT@29..30 "b"
+                COLON@30..31 ":"
+                WHITESPACE@31..32 " "
+                RESOLVABLE@32..38
+                  BACKSLASH@32..33 "\\"
+                  WHITESPACE@33..34 " "
+                  ARROW@34..36 "->"
+                  WHITESPACE@36..37 " "
+                  LITERAL@37..38
+                    INT@37..38 "2"
+              COMMA@38..39 ","
+              WHITESPACE@39..40 " "
+              ENTRY@40..52
+                TARGET@40..41
+                  KEY@40..41
+                    IDENT@40..41 "c"
+                COLON@41..42 ":"
+                WHITESPACE@42..43 " "
+                RESOLVABLE@43..52
+                  BACKSLASH@43..44 "\\"
+                  PARAM@44..50
+                    IDENT@44..45 "x"
+                    WHITESPACE@45..46 " "
+                    IN_KW@46..48 "in"
+                    WHITESPACE@48..49 " "
+                    PARAM_ALT@49..50
+                      INT@49..50 "1"
+                  WHITESPACE@50..51 " "
+                  ERROR@51..52
+                    INT@51..52 "2"
+            error 9..12: a parameter cannot take floats: its values must be few and exact
+            error 19..22: a parameter takes integers, strings or booleans, not chars
+            error 33..33: expected a parameter name
+            error 50..50: expected `->`
+            error 52..52: expected the resolvable's value after `->`
+        "#]],
+    );
+}
+
+#[test]
+fn a_resolvable_header_over_lines() {
+    let parse = crol_syntax::parse("a: \\level in 0..3,\n    elite\n    -> 1\nb: 2");
+    assert!(parse.errors().is_empty(), "{:?}", parse.errors());
+}
+
+#[test]
+fn comparisons_in_conditions() {
+    check(
+        "a<(l == 2) | (k != \"a\") | (l + 1 < $max * 2) | (-l <= 0) | (l > 1) | (l >= 1)>: 1, b<(a | b)>: 2",
+        expect![[r#"
+            DOCUMENT@0..96
+              ENTRY@0..81
+                TARGET@0..78
+                  KEY@0..1
+                    IDENT@0..1 "a"
+                  VARIANT@1..78
+                    L_ANGLE@1..2 "<"
+                    COND_BINARY@2..77
+                      COND_BINARY@2..66
+                        COND_BINARY@2..56
+                          COND_BINARY@2..44
+                            COND_BINARY@2..23
+                              COND_COMPARE@2..10
+                                L_PAREN@2..3 "("
+                                UNIT_NAME@3..4
+                                  IDENT@3..4 "l"
+                                WHITESPACE@4..5 " "
+                                EQ@5..6 "="
+                                EQ@6..7 "="
+                                WHITESPACE@7..8 " "
+                                LITERAL@8..9
+                                  INT@8..9 "2"
+                                R_PAREN@9..10 ")"
+                              WHITESPACE@10..11 " "
+                              PIPE@11..12 "|"
+                              WHITESPACE@12..13 " "
+                              COND_COMPARE@13..23
+                                L_PAREN@13..14 "("
+                                UNIT_NAME@14..15
+                                  IDENT@14..15 "k"
+                                WHITESPACE@15..16 " "
+                                BANG@16..17 "!"
+                                EQ@17..18 "="
+                                WHITESPACE@18..19 " "
+                                LITERAL@19..22
+                                  STRING@19..22 "\"a\""
+                                R_PAREN@22..23 ")"
+                            WHITESPACE@23..24 " "
+                            PIPE@24..25 "|"
+                            WHITESPACE@25..26 " "
+                            COND_COMPARE@26..44
+                              L_PAREN@26..27 "("
+                              BINARY_EXPR@27..32
+                                UNIT_NAME@27..28
+                                  IDENT@27..28 "l"
+                                WHITESPACE@28..29 " "
+                                PLUS@29..30 "+"
+                                WHITESPACE@30..31 " "
+                                LITERAL@31..32
+                                  INT@31..32 "1"
+                              WHITESPACE@32..33 " "
+                              L_ANGLE@33..34 "<"
+                              WHITESPACE@34..35 " "
+                              BINARY_EXPR@35..43
+                                CONSTANT@35..39
+                                  DOLLAR@35..36 "$"
+                                  IDENT@36..39 "max"
+                                WHITESPACE@39..40 " "
+                                STAR@40..41 "*"
+                                WHITESPACE@41..42 " "
+                                LITERAL@42..43
+                                  INT@42..43 "2"
+                              R_PAREN@43..44 ")"
+                          WHITESPACE@44..45 " "
+                          PIPE@45..46 "|"
+                          WHITESPACE@46..47 " "
+                          COND_COMPARE@47..56
+                            L_PAREN@47..48 "("
+                            PREFIX_EXPR@48..50
+                              MINUS@48..49 "-"
+                              UNIT_NAME@49..50
+                                IDENT@49..50 "l"
+                            WHITESPACE@50..51 " "
+                            L_ANGLE@51..52 "<"
+                            EQ@52..53 "="
+                            WHITESPACE@53..54 " "
+                            LITERAL@54..55
+                              INT@54..55 "0"
+                            R_PAREN@55..56 ")"
+                        WHITESPACE@56..57 " "
+                        PIPE@57..58 "|"
+                        WHITESPACE@58..59 " "
+                        COND_COMPARE@59..66
+                          L_PAREN@59..60 "("
+                          UNIT_NAME@60..61
+                            IDENT@60..61 "l"
+                          WHITESPACE@61..62 " "
+                          R_ANGLE@62..63 ">"
+                          WHITESPACE@63..64 " "
+                          LITERAL@64..65
+                            INT@64..65 "1"
+                          R_PAREN@65..66 ")"
+                      WHITESPACE@66..67 " "
+                      PIPE@67..68 "|"
+                      WHITESPACE@68..69 " "
+                      COND_COMPARE@69..77
+                        L_PAREN@69..70 "("
+                        UNIT_NAME@70..71
+                          IDENT@70..71 "l"
+                        WHITESPACE@71..72 " "
+                        R_ANGLE@72..73 ">"
+                        EQ@73..74 "="
+                        WHITESPACE@74..75 " "
+                        LITERAL@75..76
+                          INT@75..76 "1"
+                        R_PAREN@76..77 ")"
+                    R_ANGLE@77..78 ">"
+                COLON@78..79 ":"
+                WHITESPACE@79..80 " "
+                LITERAL@80..81
+                  INT@80..81 "1"
+              COMMA@81..82 ","
+              WHITESPACE@82..83 " "
+              ENTRY@83..96
+                TARGET@83..93
+                  KEY@83..84
+                    IDENT@83..84 "b"
+                  VARIANT@84..93
+                    L_ANGLE@84..85 "<"
+                    COND_PAREN@85..92
+                      L_PAREN@85..86 "("
+                      COND_BINARY@86..91
+                        COND_NAME@86..87
+                          IDENT@86..87 "a"
+                        WHITESPACE@87..88 " "
+                        PIPE@88..89 "|"
+                        WHITESPACE@89..90 " "
+                        COND_NAME@90..91
+                          IDENT@90..91 "b"
+                      R_PAREN@91..92 ")"
+                    R_ANGLE@92..93 ">"
+                COLON@93..94 ":"
+                WHITESPACE@94..95 " "
+                LITERAL@95..96
+                  INT@95..96 "2"
+        "#]],
+    );
+}
+
+#[test]
+fn comparison_errors() {
+    check(
+        "a<(l = 2)>: 1, b<(1 < l < 3)>: 2, c<(&l > 1)>: 3, d<(l)>: 4",
+        expect![[r#"
+            DOCUMENT@0..59
+              ENTRY@0..13
+                TARGET@0..10
+                  KEY@0..1
+                    IDENT@0..1 "a"
+                  VARIANT@1..10
+                    L_ANGLE@1..2 "<"
+                    COND_COMPARE@2..9
+                      L_PAREN@2..3 "("
+                      UNIT_NAME@3..4
+                        IDENT@3..4 "l"
+                      WHITESPACE@4..5 " "
+                      EQ@5..6 "="
+                      WHITESPACE@6..7 " "
+                      LITERAL@7..8
+                        INT@7..8 "2"
+                      R_PAREN@8..9 ")"
+                    R_ANGLE@9..10 ">"
+                COLON@10..11 ":"
+                WHITESPACE@11..12 " "
+                LITERAL@12..13
+                  INT@12..13 "1"
+              COMMA@13..14 ","
+              WHITESPACE@14..15 " "
+              ENTRY@15..32
+                TARGET@15..29
+                  KEY@15..16
+                    IDENT@15..16 "b"
+                  VARIANT@16..29
+                    L_ANGLE@16..17 "<"
+                    COND_COMPARE@17..28
+                      L_PAREN@17..18 "("
+                      LITERAL@18..19
+                        INT@18..19 "1"
+                      WHITESPACE@19..20 " "
+                      L_ANGLE@20..21 "<"
+                      WHITESPACE@21..22 " "
+                      UNIT_NAME@22..23
+                        IDENT@22..23 "l"
+                      WHITESPACE@23..24 " "
+                      ERROR@24..27
+                        L_ANGLE@24..25 "<"
+                        WHITESPACE@25..26 " "
+                        INT@26..27 "3"
+                      R_PAREN@27..28 ")"
+                    R_ANGLE@28..29 ">"
+                COLON@29..30 ":"
+                WHITESPACE@30..31 " "
+                LITERAL@31..32
+                  INT@31..32 "2"
+              COMMA@32..33 ","
+              WHITESPACE@33..34 " "
+              ENTRY@34..48
+                TARGET@34..45
+                  KEY@34..35
+                    IDENT@34..35 "c"
+                  VARIANT@35..45
+                    L_ANGLE@35..36 "<"
+                    COND_COMPARE@36..44
+                      L_PAREN@36..37 "("
+                      REFERENCE@37..39
+                        AMP@37..38 "&"
+                        IDENT@38..39 "l"
+                      WHITESPACE@39..40 " "
+                      R_ANGLE@40..41 ">"
+                      WHITESPACE@41..42 " "
+                      LITERAL@42..43
+                        INT@42..43 "1"
+                      R_PAREN@43..44 ")"
+                    R_ANGLE@44..45 ">"
+                COLON@45..46 ":"
+                WHITESPACE@46..47 " "
+                LITERAL@47..48
+                  INT@47..48 "3"
+              COMMA@48..49 ","
+              WHITESPACE@49..50 " "
+              ENTRY@50..59
+                TARGET@50..56
+                  KEY@50..51
+                    IDENT@50..51 "d"
+                  VARIANT@51..56
+                    L_ANGLE@51..52 "<"
+                    COND_PAREN@52..55
+                      L_PAREN@52..53 "("
+                      COND_NAME@53..54
+                        IDENT@53..54 "l"
+                      R_PAREN@54..55 ")"
+                    R_ANGLE@55..56 ">"
+                COLON@56..57 ":"
+                WHITESPACE@57..58 " "
+                LITERAL@58..59
+                  INT@58..59 "4"
+            error 5..6: equality is written `==`
+            error 24..25: comparisons do not chain: write `(a < b) & (b < c)`
+            error 37..38: a condition names a parameter bare: write `level`, not `&level`; data cannot be compared there
+        "#]],
+    );
+}

@@ -1,0 +1,5 @@
++overlap: \level in 0..10 | 5 -> 1,
++kinds: \level in 0..2 | "a" -> 1,
++empty: \level in 3..3 -> 1,
++twice: \level, level -> 1,
++bound: { p = q: 1, r: \p in 0..2 -> 3 },

@@ -1072,8 +1072,15 @@ fn the_project_file_is_checked_against_its_schema() {
 fn remote_schemas_are_fetched_without_blocking() {
     let dir = workspace("lsp-remote-schema", &[("config.crol", "")]);
     let config = uri(&dir.join("config.crol"));
-    // Nothing listens there, so fetching fails at once.
-    let text = "#![schema(\"https://127.0.0.1:9/schema.crol\")]\n\n{ replicas: 2 }";
+    // A listener that never answers keeps the fetch going until it is
+    // dropped, which ends the connection and so fails the fetch. A port
+    // where nothing listens could fail it before "fetching" is published.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!(
+        "https://127.0.0.1:{}/schema.crol",
+        listener.local_addr().unwrap().port()
+    );
+    let text = format!("#![schema(\"{url}\")]\n\n{{ replicas: 2 }}");
     let open = |client: &Client| {
         client.notify(
             "textDocument/didOpen",
@@ -1100,10 +1107,8 @@ fn remote_schemas_are_fetched_without_blocking() {
     let client = Client::start(&dir);
     open(&client);
     let diagnostics = client.diagnostics_for(&config, |d| !d.is_empty());
-    assert_eq!(
-        message(&diagnostics),
-        "schema: fetching `https://127.0.0.1:9/schema.crol`"
-    );
+    assert_eq!(message(&diagnostics), format!("schema: fetching `{url}`"));
+    drop(listener);
     let diagnostics =
         client.diagnostics_for(&config, |d| message(d).starts_with("schema: cannot fetch"));
     assert_eq!(diagnostics[0]["range"]["start"]["line"], 0);
@@ -3926,7 +3931,7 @@ fn completion_at_every_level_of_a_schema_file() {
     let dir = workspace("lsp-complete-schema-file", &[("crol/schema.crol", &text)]);
     let mut client = Client::start(&dir);
     let mut buffer = Buffer::open(&client, &dir, "crol/schema.crol");
-    let head = "#![schema(\"crate:crol@0.4\")]\n\n";
+    let head = "#![schema(\"crate:crol@0.5\")]\n\n";
     let cases: &[Case<'_>] = &[
         ("Schema { | }", &["format", "root", "types"], &[]),
         ("Schema { format: 1, | }", &["root", "types"], &["format"]),
@@ -6028,5 +6033,50 @@ fn each_stack_evaluates_with_its_own_constants() {
     );
     let diagnostics = client.diagnostics_for(&in_a, |_| true);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    client.stop();
+}
+
+#[test]
+fn parameters_complete_hover_and_have_a_semantic_token() {
+    let dir = workspace("lsp-parameters", &[("a.crol", "a: 1\n")]);
+    let mut client = Client::start(&dir);
+    let mut buffer = Buffer::open(&client, &dir, "a.crol");
+    // After `&` in a resolvable's body, and in a condition there.
+    let items = buffer.complete(&mut client, r"\level in 0..3, elite -> { hp: &| }");
+    let found = labels(&items);
+    assert!(
+        found.contains(&"level") && found.contains(&"elite"),
+        "{found:?}"
+    );
+    let level = items.iter().find(|i| i["label"] == "level").unwrap();
+    assert_eq!(level["detail"], "parameter: level in 0..3");
+    let items = buffer.complete(&mut client, r"\level in 0..3 -> { hp: 1, hp<|>: 2 }");
+    assert!(labels(&items).contains(&"level"), "{items:?}");
+    // Not in the header, where nothing is visible yet.
+    let items = buffer.complete(&mut client, r"\level in 0..3, x in &| -> 1");
+    assert!(!labels(&items).contains(&"level"), "{items:?}");
+    let about = "```crol\nlevel in 0..3\n```\n\nA parameter of the resolvable \
+                 `\\level in 0..3, elite -> ...`: in each alternative, one of these values \
+                 (`SPEC.md` 6.8).";
+    for marked in [
+        r"\le|vel in 0..3, elite -> { hp: &level }",
+        r"\level in 0..3, elite -> { hp: &le|vel }",
+        r"\level in 0..3, elite -> { hp: 1, hp<(le|vel > 1)>: 2 }",
+    ] {
+        assert_eq!(buffer.hover(&mut client, marked), about, "{marked}");
+    }
+    buffer.change(&client, "\\l in 0..2 -> &l\n");
+    let result = client.request(
+        "textDocument/semanticTokens/full",
+        json!({ "textDocument": { "uri": buffer.uri } }),
+    );
+    let data: Vec<u64> = result["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n.as_u64().unwrap())
+        .collect();
+    // The declared `l` (parameter 5, declaration), then `&` and `l`.
+    assert_eq!(data, [0, 1, 1, 5, 1, 0, 13, 1, 5, 0, 0, 1, 1, 5, 0]);
     client.stop();
 }

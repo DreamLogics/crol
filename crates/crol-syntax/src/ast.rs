@@ -866,8 +866,77 @@ ast_enum!(
         Not(CondNot),
         Binary(CondBinary),
         Paren(CondParen),
+        Compare(CondCompare),
     }
 );
+
+ast_node!(
+    /// `(level >= 1)`: a comparison of parameters, literals and constants
+    /// (`SPEC.md` 6.8). A parameter in it is a [`UnitName`].
+    CondCompare,
+    COND_COMPARE
+);
+
+/// The operator of a [`CondCompare`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[allow(missing_docs)]
+pub enum CompareOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+impl CompareOp {
+    /// How the operator is written: `==`, `<=`.
+    pub fn symbol(self) -> &'static str {
+        match self {
+            CompareOp::Eq => "==",
+            CompareOp::Ne => "!=",
+            CompareOp::Lt => "<",
+            CompareOp::Le => "<=",
+            CompareOp::Gt => ">",
+            CompareOp::Ge => ">=",
+        }
+    }
+}
+
+impl CondCompare {
+    /// The left operand.
+    pub fn lhs(&self) -> Option<Expr> {
+        children(&self.0).next()
+    }
+
+    /// The right operand.
+    pub fn rhs(&self) -> Option<Expr> {
+        children(&self.0).nth(1)
+    }
+
+    /// The operator's tokens: one, or two for `==`, `!=`, `<=` and `>=`.
+    pub fn op_tokens(&self) -> Vec<SyntaxToken> {
+        self.0
+            .children_with_tokens()
+            .filter_map(|it| it.into_token())
+            .filter(|t| matches!(t.kind(), L_ANGLE | R_ANGLE | EQ | BANG))
+            .collect()
+    }
+
+    /// The operator.
+    pub fn op(&self) -> Option<CompareOp> {
+        let kinds: Vec<SyntaxKind> = self.op_tokens().iter().map(|t| t.kind()).collect();
+        Some(match kinds.as_slice() {
+            [EQ, EQ] => CompareOp::Eq,
+            [BANG, EQ] => CompareOp::Ne,
+            [L_ANGLE] => CompareOp::Lt,
+            [L_ANGLE, EQ] => CompareOp::Le,
+            [R_ANGLE] => CompareOp::Gt,
+            [R_ANGLE, EQ] => CompareOp::Ge,
+            _ => return None,
+        })
+    }
+}
 
 ast_node!(
     /// A variant name.
@@ -959,6 +1028,7 @@ ast_enum!(
         Id(IdExpr),
         Reference(Reference),
         Constant(Constant),
+        Resolvable(Resolvable),
         Block(Block),
         List(ListExpr),
         Tuple(TupleExpr),
@@ -1069,6 +1139,114 @@ impl Constant {
     /// The name after `$`.
     pub fn name(&self) -> Option<SyntaxToken> {
         token(&self.0, IDENT)
+    }
+}
+
+ast_node!(
+    /// `\level in 0..3, elite -> expr`: a value for every combination of a
+    /// few bounded parameters (`SPEC.md` 6.8).
+    Resolvable,
+    RESOLVABLE
+);
+
+impl Resolvable {
+    /// The parameters of the header, in order.
+    pub fn params(&self) -> impl Iterator<Item = Param> + use<> {
+        children(&self.0)
+    }
+
+    /// `->`
+    pub fn arrow(&self) -> Option<SyntaxToken> {
+        token(&self.0, ARROW)
+    }
+
+    /// The body, evaluated once for each alternative.
+    pub fn body(&self) -> Option<Expr> {
+        child(&self.0)
+    }
+}
+
+ast_node!(
+    /// `level in 0..3 | 5`, or a boolean's bare `elite`, in a resolvable's
+    /// header.
+    Param,
+    PARAM
+);
+
+impl Param {
+    /// The name.
+    pub fn name(&self) -> Option<SyntaxToken> {
+        first_token(&self.0).filter(|t| t.kind() == IDENT)
+    }
+
+    /// Whether it has `in` and a bound.
+    pub fn has_bound(&self) -> bool {
+        token(&self.0, IN_KW).is_some()
+    }
+
+    /// The alternatives of its bound, joined with `|`.
+    pub fn alts(&self) -> impl Iterator<Item = ParamAlt> + use<> {
+        children(&self.0)
+    }
+}
+
+ast_node!(
+    /// `0..3`, `0..=2`, `-1`, `"a"` or `true` in a parameter's bound.
+    ParamAlt,
+    PARAM_ALT
+);
+
+/// What a [`ParamAlt`] is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParamAltKind {
+    /// An integer, as written, with its sign.
+    Int(SyntaxToken, bool),
+    /// `a..b` or `a..=b`: the bounds, each with its sign, and whether the
+    /// end is in it.
+    Range {
+        /// The first value.
+        start: (SyntaxToken, bool),
+        /// The end.
+        end: (SyntaxToken, bool),
+        /// `..=`
+        inclusive: bool,
+    },
+    /// A string, `true` or `false`, or a token that cannot bound a
+    /// parameter, such as a float.
+    Token(SyntaxToken),
+}
+
+impl ParamAlt {
+    /// What it is; `None` where its tokens are missing.
+    pub fn kind(&self) -> Option<ParamAltKind> {
+        let tokens: Vec<SyntaxToken> = self
+            .0
+            .children_with_tokens()
+            .filter_map(|it| it.into_token())
+            .filter(|t| !t.kind().is_trivia())
+            .collect();
+        let mut ints = Vec::new();
+        let mut negative = false;
+        let mut dots = false;
+        let mut inclusive = false;
+        for token in &tokens {
+            match token.kind() {
+                MINUS => negative = true,
+                INT => ints.push((token.clone(), std::mem::take(&mut negative))),
+                DOT2 => dots = true,
+                EQ => inclusive = true,
+                _ => return Some(ParamAltKind::Token(token.clone())),
+            }
+        }
+        match (ints.as_slice(), dots) {
+            ([one], false) => Some(ParamAltKind::Int(one.0.clone(), one.1)),
+            ([start, end], true) => Some(ParamAltKind::Range {
+                start: start.clone(),
+                end: end.clone(),
+                inclusive,
+            }),
+            _ => None,
+        }
     }
 }
 

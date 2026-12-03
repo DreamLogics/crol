@@ -317,8 +317,10 @@ fn items_at(
                 )
             })
             .collect();
-        // In a condition (`SPEC.md` 8.2).
+        // In a condition (`SPEC.md` 8.2), and the parameters it may name
+        // (`SPEC.md` 6.8).
         items.push(item("!".to_owned(), CompletionItemKind::OPERATOR, None));
+        items.extend(completer.params());
         return items;
     }
     match completer.cursor.slot {
@@ -675,11 +677,27 @@ impl Completer<'_> {
 
     /// After `&`: `self`, `parent`, `super`, `top`, `root`, `default`, the binds visible at
     /// the cursor and the templates.
+    /// The parameters of the resolvables around the cursor (`SPEC.md` 6.8).
+    fn params(&self) -> Vec<CompletionItem> {
+        crate::params::visible(&self.root, self.offset)
+            .iter()
+            .filter_map(|param| {
+                let name = param.name()?.text().to_owned();
+                Some(item(
+                    name,
+                    CompletionItemKind::VARIABLE,
+                    Some(format!("parameter: {}", crate::params::describe(param))),
+                ))
+            })
+            .collect()
+    }
+
     fn reference_starts(&self) -> Vec<CompletionItem> {
         let mut items: Vec<CompletionItem> = ["self", "parent", "super", "top", "root", "default"]
             .into_iter()
             .map(|k| item(k.to_owned(), CompletionItemKind::KEYWORD, None))
             .collect();
+        items.extend(self.params());
         let mut names = Vec::new();
         for block in self.blocks() {
             for child in block.syntax().children() {
@@ -958,7 +976,9 @@ fn value_items(schema: &SchemaFile, ty: &TypeExpr, out: &mut Vec<CompletionItem>
             value_items(schema, inner, out, depth + 1);
         }
         // The values of the type written in place; ids come after `@`.
-        TypeExpr::IdOr(_, inner) => value_items(schema, inner, out, depth + 1),
+        TypeExpr::IdOr(_, inner) | TypeExpr::Resolvable(_, inner) => {
+            value_items(schema, inner, out, depth + 1)
+        }
         TypeExpr::Named(path) => match schema.get(path) {
             Some(TypeDef::Enum { variants, .. }) => {
                 for (name, variant) in variants {

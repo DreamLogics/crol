@@ -9,8 +9,32 @@ Before 1.0, any release may change the format (`SPEC.md` 14.6).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-03
+
 ### Added
 
+- Resolvables (#41, `SPEC.md` 6.8, 10.15): a value written once for every
+  combination of a few bounded parameters, such as a unit's stats at each
+  level, `+artillery: \level in 0..3, elite -> Unit { hit_points: 120 + &level * 30, speed<elite & (level == 2)>: & * 1.1, .. }`.
+  Parameters are bounded by integer values and ranges, strings or booleans,
+  read as `&level`, and compared in conditions as parenthesised atoms,
+  `<(level >= 1) & civ_x>`, each counting 1 for specificity. Every alternative is
+  evaluated with the data, and is part of its fingerprint; Rust picks one with
+  `crol::Resolvable<(u32, bool), Unit>::resolve((1, true))`, whose deserializing
+  names the alternative in errors and stores identical ones once. Later layers
+  patch every alternative, or change the header in any way, and an entry that can
+  no longer apply is a warning. Reading a resolvable gives one, done in each
+  alternative. Conditions on parameters work in templates, list elements and
+  value mode too, where they stay in their block. The schema records
+  `Resolvable(K, T)`, and tools check the header against `K`. `crol explain`
+  takes an alternative, `'artillery<(level == 1) & (elite == true)>.name'`;
+  `crol::to_string` writes a resolvable back as its header, first alternative and
+  what the others change. The language server completes and hovers parameters
+  and marks them as parameters; the tree-sitter grammar and the Zed and Helix
+  queries know the syntax. Compiled layers are format 11.
+- Comparison macros (#41, `SPEC.md` 6.7): `eq!`, `ne!`, `lt!`, `le!`, `gt!` and
+  `ge!` give a boolean, comparing numbers, strings, chars and booleans; anything
+  else is an error.
 - Constants the program gives (#36, `SPEC.md` 6.1.4): `$name` reads a value
   given with `CrolComposer::with_constant("foo_count", 42)?`, any `Serialize`,
   the same in every layer and context: `field: & + $foo_count`. Selectors work
@@ -58,10 +82,11 @@ Before 1.0, any release may change the format (`SPEC.md` 14.6).
 
 ### Changed
 
-- The `.crob` format is version 10, for constants (`$name`, kept by name); it was
-  version 9 for seals and the macros `min!`, `max!` and `abs!`. Files of an
-  earlier version are compiled again. A build of `main` from between the seal
-  and macro changes reports a version 9 file that uses the new macros as corrupt.
+- The `.crob` format is version 11, for resolvables; it was 8 in 0.4.1, 9 on
+  `main` for seals and the macros `min!`, `max!` and `abs!`, and 10 for constants
+  (`$name`, kept by name). Files of an earlier version are compiled again. A
+  build of `main` from between the seal and macro changes reports a version 9
+  file that uses the new macros as corrupt.
 - `$` is a token: `$name` is a constant, and `$` elsewhere is an error as it was.
   `crol_eval::DataOptions` has the field `constants`, `SchemaFile` the field
   `constants` and `Project` the field `constants`, so code that builds them
@@ -764,7 +789,8 @@ What changed during development, before anything was published.
   cursor, keep an existing `:`, and are triggered where keys and values
   start; a document just opened is evaluated at once.
 
-[Unreleased]: https://github.com/DreamLogics/crol/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/DreamLogics/crol/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/DreamLogics/crol/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/DreamLogics/crol/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/DreamLogics/crol/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/DreamLogics/crol/compare/v0.2.0...v0.3.0

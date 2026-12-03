@@ -1,0 +1,4 @@
+// A later layer widens the domain, and patches every alternative.
+artillery: \level in 0..4, elite -> & ~ { tier: &level },
+artillery.hit_points<(level == 3)>: & + 5,
+artillery.armour: 2,

@@ -170,6 +170,8 @@ fn data_path(root: &Value, path: &str) -> Option<DataPath> {
                 DataStep::Index(usize::try_from(*i).ok()?)
             }
             (PathStep::Accessor(i), _) => DataStep::Key(Key::Int(*i)),
+            // An alternative is where its resolvable is.
+            (PathStep::Alternative(_), _) => continue,
         };
         value = DataPath::new([next.clone()]).value_in(value)?;
         out.push(next);

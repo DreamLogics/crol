@@ -2,10 +2,10 @@
 ; match a node, the last one counts, so the general ones come first.
 
 ; Operators and punctuation.
-["+" "-" "*" "/" "%" "~" "~^" "|" "??" "^" "&" "!" "?" ":=" "=" ".."] @operator
+["+" "-" "*" "/" "%" "~" "~^" "|" "??" "^" "&" "!" "?" ":=" "=" ".." "..="] @operator
 [":" ";" "," "." "::"] @punctuation.delimiter
 ["{" "}" "[" "]" "(" ")"] @punctuation.bracket
-["use" "schema" "type" "scope" "extends" "variant" "as" "super"] @keyword
+["use" "schema" "type" "scope" "extends" "variant" "as" "super" "in"] @keyword
 
 ; Comments.
 (line_comment) @comment.line
@@ -33,7 +33,7 @@
 (block type: (identifier) @type)
 (named_tuple name: (identifier) @constructor)
 (macro_call name: (identifier) @function.macro)
-(unit_name (identifier) @type.enum.variant)
+(unit_name !parameter (identifier) @type.enum.variant)
 (type_attr name: (identifier) @type)
 (use_alias name: (identifier) @type)
 (type_expr (identifier) @type)
@@ -48,6 +48,13 @@
 ; Constants: `$name`.
 (constant "$" @constant)
 (constant name: (identifier) @constant)
+
+; Resolvables: `\level in 0..3, elite -> value`, and their parameters in
+; comparisons, `<(level >= 1)>`.
+(resolvable ["\\" "->"] @operator)
+(param name: (identifier) @variable.parameter)
+(unit_name parameter: (identifier) @variable.parameter)
+(cond_compare op: _ @operator)
 
 ; Variants.
 (cond_name (identifier) @label)

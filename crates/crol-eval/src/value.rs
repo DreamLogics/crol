@@ -303,6 +303,115 @@ impl Keyed {
     }
 }
 
+/// A resolvable's value (`SPEC.md` 6.8): one value for each alternative of
+/// its parameters. Alternatives that are identical share one value.
+#[derive(Debug, Clone)]
+pub struct Resolvable {
+    /// The parameters, in header order, each with its values in domain
+    /// order.
+    pub params: Vec<ResolvableParam>,
+    /// The distinct values.
+    pub values: Vec<Value>,
+    /// For each alternative, in domain order (the first parameter varies
+    /// slowest), its value's index in `values`.
+    pub alternatives: Vec<usize>,
+}
+
+/// A parameter of a [`Resolvable`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvableParam {
+    /// The name, `level` in `\level in 0..3`.
+    pub name: Arc<str>,
+    /// Its values, in domain order.
+    pub values: Vec<crate::ParamValue>,
+}
+
+impl Resolvable {
+    /// Every alternative, in domain order: the value of each parameter, in
+    /// header order.
+    pub fn keys(&self) -> Vec<Vec<crate::ParamValue>> {
+        let mut out = vec![Vec::new()];
+        for param in &self.params {
+            let mut next = Vec::with_capacity(out.len() * param.values.len());
+            for prefix in &out {
+                for value in &param.values {
+                    let mut key: Vec<crate::ParamValue> = prefix.clone();
+                    key.push(value.clone());
+                    next.push(key);
+                }
+            }
+            out = next;
+        }
+        out
+    }
+
+    /// The position of an alternative in domain order; `None` outside the
+    /// domain.
+    pub fn index_of(&self, key: &[crate::ParamValue]) -> Option<usize> {
+        if key.len() != self.params.len() {
+            return None;
+        }
+        let mut index = 0;
+        for (param, value) in self.params.iter().zip(key) {
+            let at = param.values.iter().position(|v| v == value)?;
+            index = index * param.values.len() + at;
+        }
+        Some(index)
+    }
+
+    /// The value of an alternative; `None` outside the domain.
+    pub fn get(&self, key: &[crate::ParamValue]) -> Option<&Value> {
+        let index = self.index_of(key)?;
+        self.values.get(*self.alternatives.get(index)?)
+    }
+
+    /// Each alternative's key and value, in domain order.
+    pub fn iter(&self) -> impl Iterator<Item = (Vec<crate::ParamValue>, &Value)> {
+        self.keys()
+            .into_iter()
+            .zip(&self.alternatives)
+            .map(|(key, &i)| (key, &self.values[i]))
+    }
+
+    /// The header as written: `\level in 0..3, elite`.
+    pub fn header(&self) -> String {
+        let params: Vec<String> = self
+            .params
+            .iter()
+            .map(|p| {
+                crate::ir::Param {
+                    name: p.name.clone(),
+                    values: p.values.clone(),
+                    span: Span::detached(),
+                }
+                .describe()
+            })
+            .collect();
+        format!("\\{}", params.join(", "))
+    }
+
+    /// Makes a resolvable of a value for each alternative, in domain order,
+    /// storing identical ones once.
+    pub fn from_alternatives(params: Vec<ResolvableParam>, alternatives: Vec<Value>) -> Self {
+        let mut values: Vec<Value> = Vec::new();
+        let mut indices = Vec::with_capacity(alternatives.len());
+        for value in alternatives {
+            match values.iter().position(|v| v.identical(&value)) {
+                Some(i) => indices.push(i),
+                None => {
+                    indices.push(values.len());
+                    values.push(value);
+                }
+            }
+        }
+        Self {
+            params,
+            values,
+            alternatives: indices,
+        }
+    }
+}
+
 /// The kind and contents of a [`Value`].
 #[derive(Debug, Clone)]
 pub enum ValueKind {
@@ -330,6 +439,9 @@ pub enum ValueKind {
     NamedTuple(Arc<str>, Vec<Value>),
     /// `{ ... }`, `Service { ... }`
     Keyed(Box<Keyed>),
+    /// `\level in 0..3 -> ...`: a value for each alternative (`SPEC.md`
+    /// 6.8).
+    Resolvable(Box<Resolvable>),
 }
 
 /// An evaluated value, with the span of the expression that produced it.
@@ -375,6 +487,14 @@ impl Value {
                         .iter()
                         .all(|(k, v)| b.entries.get(k).is_some_and(|w| v.equals(w)))
             }
+            (Resolvable(a), Resolvable(b)) => {
+                a.params == b.params
+                    && a.alternatives.len() == b.alternatives.len()
+                    && a.alternatives
+                        .iter()
+                        .zip(&b.alternatives)
+                        .all(|(&i, &j)| a.values[i].equals(&b.values[j]))
+            }
             _ => false,
         }
     }
@@ -397,6 +517,14 @@ impl Value {
                         .iter()
                         .zip(&b.entries)
                         .all(|((k, v), (l, w))| k == l && v.identical(w))
+            }
+            (Resolvable(a), Resolvable(b)) => {
+                a.params == b.params
+                    && a.alternatives.len() == b.alternatives.len()
+                    && a.alternatives
+                        .iter()
+                        .zip(&b.alternatives)
+                        .all(|(&i, &j)| a.values[i].identical(&b.values[j]))
             }
             _ => self.equals(other),
         }
@@ -423,6 +551,7 @@ impl ValueKind {
             ValueKind::UnitName(_) => "a unit name",
             ValueKind::NamedTuple(..) => "a named tuple",
             ValueKind::Keyed(_) => "a keyed value",
+            ValueKind::Resolvable(_) => "a resolvable",
         }
     }
 }

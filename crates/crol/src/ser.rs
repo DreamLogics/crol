@@ -204,6 +204,13 @@ impl<'c> ser::Serializer for ValueSerializer<'c> {
         v: &T,
     ) -> Result<Value, Error> {
         let config = self.config;
+        if name == crate::resolvable::RESOLVABLE_TOKEN {
+            // Its header and values, rather than the map other formats see.
+            crate::resolvable::SERIALIZING_PARTS.with(|parts| parts.set(true));
+            let inner = v.serialize(self);
+            crate::resolvable::SERIALIZING_PARTS.with(|parts| parts.set(false));
+            return resolvable_from_parts(inner?);
+        }
         let inner = v.serialize(self)?;
         if name == EXPRESSION_TOKEN {
             return match &inner.kind {
@@ -312,6 +319,46 @@ impl<'c> ser::Serializer for ValueSerializer<'c> {
             Some(len),
         ))
     }
+}
+
+/// A resolvable from what `Resolvable` gives the serializer: its names,
+/// each parameter's values, and each alternative's value.
+fn resolvable_from_parts(parts: Value) -> Result<Value, Error> {
+    let broken = || Error::new("internal error: a resolvable's parts are not as written");
+    let ValueKind::Tuple(mut parts) = parts.kind else {
+        return Err(broken());
+    };
+    let (Some(values), Some(domains), Some(names)) = (parts.pop(), parts.pop(), parts.pop()) else {
+        return Err(broken());
+    };
+    let (ValueKind::List(names), ValueKind::List(domains), ValueKind::List(values)) =
+        (names.kind, domains.kind, values.kind)
+    else {
+        return Err(broken());
+    };
+    if names.is_empty() {
+        return Err(Error::new(
+            "a resolvable read from another format has no parameter names, so it cannot be written as CROL",
+        ));
+    }
+    let mut params = Vec::new();
+    for (name, domain) in names.into_iter().zip(domains) {
+        let (ValueKind::String(name), ValueKind::List(domain)) = (name.kind, domain.kind) else {
+            return Err(broken());
+        };
+        let values = domain
+            .into_iter()
+            .map(|value| match value.kind {
+                ValueKind::Int(i) => Ok(crol_eval::ParamValue::Int(i)),
+                ValueKind::String(s) => Ok(crol_eval::ParamValue::Str(s)),
+                ValueKind::Bool(b) => Ok(crol_eval::ParamValue::Bool(b)),
+                _ => Err(broken()),
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        params.push(crol_eval::ResolvableParam { name, values });
+    }
+    let resolvable = crol_eval::Resolvable::from_alternatives(params, values);
+    Ok(value(ValueKind::Resolvable(Box::new(resolvable))))
 }
 
 enum SeqKind {

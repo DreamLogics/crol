@@ -46,7 +46,7 @@ Created /path/to/project/project.crol
 Created /path/to/project/data/base/main.crod
 
 Next:
-  - add `crol = "0.4"` to [dependencies] in Cargo.toml, if it is not there yet
+  - add `crol = "0.5"` to [dependencies] in Cargo.toml, if it is not there yet
   - write your data in data/base/main.crod
   - run `crol check`
 ```
@@ -250,6 +250,11 @@ web.replicas in {prod}:
 
 `--context a,b` chooses the context. In a project the layers can be left out, as
 for `crol eval`: `crol explain web.port`. The key is required.
+
+For a [resolvable](language.md#resolvables), name the alternative as the condition
+that holds there, with a value for each parameter:
+`crol explain 'units.artillery<(level == 1) & (elite == true)>.name'`. The
+operations are then those of that alternative, its conditional ones included.
 
 An [id](language.md#scopes) has no operations of its own to show. What you want
 to know of one is which scope it resolved in, as an inner key may shadow an outer

@@ -286,6 +286,37 @@ pub fn encode(out: &mut Vec<u8>, value: &Value) {
                 encode(out, value);
             }
         }
+        // The parameters, each with its values, then every alternative in
+        // domain order, identical ones as many times as they are there
+        // (appendix B).
+        ValueKind::Resolvable(resolvable) => {
+            out.push(0x0D);
+            leb128(out, resolvable.params.len() as u128);
+            for param in &resolvable.params {
+                encode_name(out, &param.name);
+                leb128(out, param.values.len() as u128);
+                for value in &param.values {
+                    match value {
+                        crate::ParamValue::Int(i) => {
+                            out.push(0x02);
+                            out.extend_from_slice(&i.to_le_bytes());
+                        }
+                        crate::ParamValue::Str(s) => {
+                            out.push(0x05);
+                            encode_name(out, s);
+                        }
+                        crate::ParamValue::Bool(b) => {
+                            out.push(0x01);
+                            out.push(u8::from(*b));
+                        }
+                    }
+                }
+            }
+            leb128(out, resolvable.alternatives.len() as u128);
+            for &index in &resolvable.alternatives {
+                encode(out, &resolvable.values[index]);
+            }
+        }
     }
 }
 

@@ -726,6 +726,13 @@ gives an integer, a float step a float.
 Another macro, `seal!(value)`, is not about numbers: it keeps everything in a value as it
 is. See [Sealing fields](#sealing-fields).
 
+Six more compare two values and give a boolean: `eq!(a, b)`, `ne!`, `lt!`, `le!`,
+`gt!` and `ge!`, for equal, not equal, below, at most, above and at least. They
+compare numbers with numbers, strings, chars and booleans with their own kind, and
+anything else is an error: `eq!(1, "1")` is not `false` but a mistake. Comparisons
+are macros so that `<` is always the start of a condition. Nothing branches on the
+result in a value; [resolvables](#resolvables) are where conditions compare.
+
 ```crol
 // example.crod
 +hit_points: 1100
@@ -847,6 +854,77 @@ program gives can only be a value.
 After `$`, nothing is a keyword: `$root` is the constant `root`, not `&root`.
 Constants have their own sign so that they never clash with the binds and
 templates the data defines.
+
+## Resolvables
+
+Some values have no single final value until your program says more, such as a
+unit's stats at each upgrade level. A variant cannot say this, as every unit has a
+level of its own at the same time. A _resolvable_ is a value written once for
+every combination of a few _parameters_:
+
+```crol
+// units.crod
++artillery: \level in 0..3, elite -> Unit {
+    name: "Artillery",
+    hit_points: 120 + &level * 30,
+    speed: 1.0,
+    is_heavy: ge!(&level, 1),
+    name<(level >= 1)>: "Hvy Artillery",
+    speed<elite & (level == 2)>: & * 1.5,
+}
+```
+
+`\` starts the header and `->` ends it. Each parameter is bounded, so that every
+alternative can be evaluated with the rest of the data:
+
+- integers, by values and ranges joined with `|`, as in a Rust pattern:
+  `level in 0..3`, `level in 0..=2`, `level in 1 | 5 | 10..20`;
+- strings, by values: `kind in "basic" | "advanced"`;
+- a boolean, by its name alone: `elite` is `false` and `true`.
+
+The header above has six alternatives, `level` 0, 1 or 2 times `elite` or not, and
+your program [picks one](rust.md#resolvables): `resolve((1, true))`.
+
+**In the body**, `&level` reads the parameter, like a [bind](#binds): in the body
+and in every block in it. In a condition, a parameter is written bare, and
+compared in parentheses: `<(level >= 1)>`, `<elite & (level == 2)>`,
+`<(kind != "basic") | elite>`. The parentheses keep the `>` of `>=` from closing
+the condition. A comparison takes parameters, literals and
+[constants](#constants), with arithmetic: `<(level + 1 >= $max_level)>`. It never
+takes data, such as `&root.x`: which entries apply is settled before any value is
+known. Conditions on parameters and [variants](variants.md) mix freely, and a
+comparison counts as much as a variant name when [entries
+compete](variants.md#which-entry-wins).
+
+Elsewhere, in a value, a comparison is a macro, so that `<` always starts a
+condition: `eq!`, `ne!`, `lt!`, `le!`, `gt!` and `ge!`, each giving a boolean.
+
+**Later layers** change a resolvable as they change anything else. A patch without
+a header applies in every alternative its condition holds in, and a new header
+replaces the old one, here widening the domain:
+
+```crol
+// mod.crod
+artillery.armour: 2
+artillery.hit_points<(level == 2)>: & + 10
+artillery: \level in 0..4, elite -> & ~ { tier: &level }
+```
+
+In the new alternative, `level == 3`, the first header's body is evaluated with
+`&level` 3, so the levels the base layer never knew still get their stats from it.
+The last header decides which alternatives there are. An entry whose condition can
+no longer hold, such as one on a parameter a later header removed, is skipped, and
+tools warn of it. A plain value written over a resolvable replaces it, header and
+all.
+
+**Reading one** gives a resolvable too. `+label: &root.artillery.name` makes
+`label` a resolvable over `level` and `elite`, each alternative reading
+`artillery`'s at the same values. A [template](#templates-and-spreads) can be a
+resolvable, and its conditions stay in its block.
+
+To see one alternative's history, give it to [`crol
+explain`](cli.md#crol-explain) as the condition that holds there:
+`crol explain 'artillery<(level == 1) & (elite == true)>.name'`.
 
 ## Ids
 
@@ -981,8 +1059,10 @@ and `#[scope]`, which makes the entry's value a scope for ids (see
 
 CROL is data with a little arithmetic, not a programming language. Apart from the
 [built-in macros](#arithmetic-and-strings), there are no functions, and there are
-no conditionals, comparisons, loops or imports, and a file cannot
-read the environment, the clock or other files. That is what makes evaluation
+no conditional expressions, loops or imports, and a file cannot
+read the environment, the clock or other files. What depends on a condition is an
+entry, under a [variant](variants.md) or a [resolvable's](#resolvables) parameters,
+never a value computed from the data. That is what makes evaluation
 predictable: the same files, with the same constants, give the same data, on
 every machine.
 

@@ -16,7 +16,7 @@ use std::sync::Arc;
 use crol_syntax::{TextRange, TextSize};
 use indexmap::IndexSet;
 
-use crate::cond::Cond;
+use crate::cond::{Arith, Compare, Cond, Operand, Scalar};
 use crate::ir::*;
 use crate::lower::LoweredData;
 use crate::source::{FileId, Sources, Span};
@@ -25,7 +25,7 @@ use crate::value::{IdPath, Key};
 const MAGIC: &[u8; 4] = b"CROB";
 
 /// The version of the format: files of another are refused, and made again.
-pub const FORMAT: u32 = 10;
+pub const FORMAT: u32 = 11;
 
 /// The magic, the format, the hash of the rest of the file, the hash of the
 /// documents and the size of what is compressed.
@@ -220,6 +220,99 @@ impl Writer<'_> {
                 self.out.push(8);
                 self.string(name);
             }
+            RefKind::Param(name) => {
+                self.out.push(9);
+                self.string(name);
+            }
+        }
+    }
+
+    fn param_value(&mut self, value: &ParamValue) {
+        match value {
+            ParamValue::Int(i) => {
+                self.out.push(0);
+                self.int(*i);
+            }
+            ParamValue::Str(s) => {
+                self.out.push(1);
+                self.string(s);
+            }
+            ParamValue::Bool(b) => {
+                self.out.push(2);
+                self.flag(*b);
+            }
+        }
+    }
+
+    fn header(&mut self, header: &Header) {
+        self.list(&header.params, |w, param| {
+            w.string(&param.name);
+            w.list(&param.values, Self::param_value);
+            w.span(param.span);
+        });
+        self.span(header.span);
+    }
+
+    fn scalar(&mut self, scalar: &Scalar) {
+        match scalar {
+            Scalar::Int(i) => {
+                self.out.push(0);
+                self.int(*i);
+            }
+            Scalar::Float(f) => {
+                self.out.push(1);
+                self.out.extend_from_slice(&f.to_le_bytes());
+            }
+            Scalar::Str(s) => {
+                self.out.push(2);
+                self.string(s);
+            }
+            Scalar::Char(c) => {
+                self.out.push(3);
+                self.uint((*c).into());
+            }
+            Scalar::Bool(b) => {
+                self.out.push(4);
+                self.flag(*b);
+            }
+        }
+    }
+
+    fn operand(&mut self, operand: &Operand) {
+        match operand {
+            Operand::Param(name, span) => {
+                self.out.push(0);
+                self.string(name);
+                self.span(*span);
+            }
+            Operand::Constant(name, span) => {
+                self.out.push(1);
+                self.string(name);
+                self.span(*span);
+            }
+            Operand::Literal(value, span) => {
+                self.out.push(2);
+                self.scalar(value);
+                self.span(*span);
+            }
+            Operand::Neg(inner, span) => {
+                self.out.push(3);
+                self.operand(inner);
+                self.span(*span);
+            }
+            Operand::Arith(op, a, b, span) => {
+                self.out.push(4);
+                self.out.push(match op {
+                    Arith::Add => 0,
+                    Arith::Sub => 1,
+                    Arith::Mul => 2,
+                    Arith::Div => 3,
+                    Arith::Rem => 4,
+                });
+                self.operand(a);
+                self.operand(b);
+                self.span(*span);
+            }
         }
     }
 
@@ -319,8 +412,14 @@ impl Writer<'_> {
                     MacroKind::Min => 5,
                     MacroKind::Max => 6,
                     MacroKind::Abs => 7,
+                    MacroKind::Compare(c) => 8 + comparison_tag(*c),
                 });
                 self.ids(args);
+            }
+            ExprKind::Resolvable(resolvable) => {
+                self.out.push(20);
+                self.header(&resolvable.0);
+                self.id(resolvable.1);
             }
             ExprKind::Error => self.out.push(17),
         }
@@ -337,6 +436,7 @@ impl Writer<'_> {
         self.selectors(&entry.path);
         self.option(entry.value.as_ref(), |w, id| w.id(*id));
         self.span(entry.span);
+        self.option(entry.condition.as_deref(), Self::condition);
     }
 
     fn block(&mut self, block: &Block) {
@@ -362,6 +462,18 @@ impl Writer<'_> {
             Cond::And(a, b) => self.pair(2, a, b),
             Cond::Or(a, b) => self.pair(3, a, b),
             Cond::Xor(a, b) => self.pair(4, a, b),
+            Cond::Param(name, span) => {
+                self.out.push(5);
+                self.string(name);
+                self.span(*span);
+            }
+            Cond::Compare(compare) => {
+                self.out.push(6);
+                self.out.push(comparison_tag(compare.op));
+                self.operand(&compare.lhs);
+                self.operand(&compare.rhs);
+                self.span(compare.span);
+            }
         }
     }
 
@@ -386,6 +498,13 @@ impl Writer<'_> {
         self.option(op.condition.as_ref(), Self::condition);
         self.list(&op.blocks, |w, path| w.selectors(path));
     }
+}
+
+fn comparison_tag(comparison: Comparison) -> u8 {
+    Comparison::ALL
+        .iter()
+        .position(|c| *c == comparison)
+        .expect("every comparison is in `ALL`") as u8
 }
 
 /// What lowering a layer gave, as bytes.
@@ -751,8 +870,98 @@ impl Reader<'_> {
             6 => RefKind::ValueBind(self.bind_id()?),
             7 => RefKind::Top,
             8 => RefKind::Constant(self.string()?),
+            9 => RefKind::Param(self.string()?),
             _ => return Err(Corrupt),
         })
+    }
+
+    fn param_value(&mut self) -> Read<ParamValue> {
+        Ok(match self.byte()? {
+            0 => ParamValue::Int(self.int()?),
+            1 => ParamValue::Str(self.string()?),
+            2 => ParamValue::Bool(self.flag()?),
+            _ => return Err(Corrupt),
+        })
+    }
+
+    /// A header, held to what lowering checks: at least one parameter,
+    /// each with distinct values of one kind, and few enough alternatives.
+    fn header(&mut self) -> Read<Header> {
+        let params = self.list(|r| {
+            let name = r.string()?;
+            let values = r.list(Self::param_value)?;
+            let span = r.span()?;
+            Ok(Param { name, values, span })
+        })?;
+        let span = self.span()?;
+        let mut count = 1usize;
+        for (i, param) in params.iter().enumerate() {
+            let Some(first) = param.values.first() else {
+                return Err(Corrupt);
+            };
+            let distinct: std::collections::HashSet<&ParamValue> = param.values.iter().collect();
+            if distinct.len() != param.values.len()
+                || !param.values.iter().all(|v| v.same_kind(first))
+                || params[..i].iter().any(|p| p.name == param.name)
+            {
+                return Err(Corrupt);
+            }
+            count = count.checked_mul(param.values.len()).ok_or(Corrupt)?;
+        }
+        if params.is_empty() || count > MAX_RESOLVABLE_ALTERNATIVES {
+            return Err(Corrupt);
+        }
+        Ok(Header { params, span })
+    }
+
+    fn scalar(&mut self) -> Read<Scalar> {
+        Ok(match self.byte()? {
+            0 => Scalar::Int(self.int()?),
+            1 => {
+                let raw: [u8; 8] = self.bytes(8)?.try_into().map_err(|_| Corrupt)?;
+                Scalar::Float(f64::from_le_bytes(raw))
+            }
+            2 => Scalar::Str(self.string()?),
+            3 => {
+                let c = u32::try_from(self.uint()?).map_err(|_| Corrupt)?;
+                Scalar::Char(char::from_u32(c).ok_or(Corrupt)?)
+            }
+            4 => Scalar::Bool(self.flag()?),
+            _ => return Err(Corrupt),
+        })
+    }
+
+    fn operand(&mut self, depth: usize) -> Read<Operand> {
+        if depth > crol_syntax::MAX_NESTING {
+            return Err(Corrupt);
+        }
+        Ok(match self.byte()? {
+            0 => Operand::Param(self.string()?, self.span()?),
+            1 => Operand::Constant(self.string()?, self.span()?),
+            2 => Operand::Literal(self.scalar()?, self.span()?),
+            3 => Operand::Neg(Box::new(self.operand(depth + 1)?), self.span()?),
+            4 => {
+                let op = match self.byte()? {
+                    0 => Arith::Add,
+                    1 => Arith::Sub,
+                    2 => Arith::Mul,
+                    3 => Arith::Div,
+                    4 => Arith::Rem,
+                    _ => return Err(Corrupt),
+                };
+                let a = Box::new(self.operand(depth + 1)?);
+                let b = Box::new(self.operand(depth + 1)?);
+                Operand::Arith(op, a, b, self.span()?)
+            }
+            _ => return Err(Corrupt),
+        })
+    }
+
+    fn comparison(&mut self) -> Read<Comparison> {
+        Comparison::ALL
+            .get(usize::from(self.byte()?))
+            .copied()
+            .ok_or(Corrupt)
     }
 
     fn expr(&mut self) -> Read<Expr> {
@@ -803,6 +1012,7 @@ impl Reader<'_> {
                     5 => MacroKind::Min,
                     6 => MacroKind::Max,
                     7 => MacroKind::Abs,
+                    tag @ 8..=13 => MacroKind::Compare(Comparison::ALL[usize::from(tag - 8)]),
                     _ => return Err(Corrupt),
                 };
                 let args = self.expr_ids()?;
@@ -814,6 +1024,10 @@ impl Reader<'_> {
             17 => ExprKind::Error,
             18 => ExprKind::Not(self.expr_id()?),
             19 => ExprKind::Scope(self.expr_id()?),
+            20 => {
+                let header = Arc::new(self.header()?);
+                ExprKind::Resolvable(Box::new((header, self.expr_id()?)))
+            }
             _ => return Err(Corrupt),
         };
         Ok(Expr {
@@ -844,6 +1058,19 @@ impl Reader<'_> {
             path,
             value,
             span: self.span()?,
+            condition: self
+                .option(|r| r.condition(0))?
+                .map(Box::new)
+                .map(|c| {
+                    let mut names = Vec::new();
+                    c.names(&mut names);
+                    if names.is_empty() {
+                        Ok(c)
+                    } else {
+                        Err(Corrupt)
+                    }
+                })
+                .transpose()?,
         })
     }
 
@@ -873,6 +1100,17 @@ impl Reader<'_> {
             2 => Cond::And(sub(self)?, sub(self)?),
             3 => Cond::Or(sub(self)?, sub(self)?),
             4 => Cond::Xor(sub(self)?, sub(self)?),
+            5 => {
+                let name = self.string()?;
+                Cond::Param(name, self.span()?)
+            }
+            6 => {
+                let op = self.comparison()?;
+                let lhs = self.operand(depth + 1)?;
+                let rhs = self.operand(depth + 1)?;
+                let span = self.span()?;
+                Cond::Compare(Arc::new(Compare { op, lhs, rhs, span }))
+            }
             _ => return Err(Corrupt),
         })
     }
@@ -1033,6 +1271,7 @@ fn check(ir: &Ir, first_expr: usize, first_block: usize, first_bind: usize) -> R
             | ExprKind::Neg(child)
             | ExprKind::Not(child)
             | ExprKind::Scope(child) => holds(*child)?,
+            ExprKind::Resolvable(resolvable) => holds(resolvable.1)?,
             ExprKind::Binary(_, lhs, rhs) => {
                 holds(*lhs)?;
                 holds(*rhs)?;

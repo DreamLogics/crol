@@ -40,6 +40,8 @@ pub enum SyntaxKind {
     VARIANT_KW,
     SUPER_KW,
     SCOPE_KW,
+    /// `in`, in a resolvable's header (`SPEC.md` 6.8).
+    IN_KW,
 
     // Punctuation (`SPEC.md` 2.5).
     L_BRACE,
@@ -75,6 +77,10 @@ pub enum SyntaxKind {
     BANG,
     /// `$`, before a constant's name (`SPEC.md` 6.1.4).
     DOLLAR,
+    /// `\`, which starts a resolvable (`SPEC.md` 6.8).
+    BACKSLASH,
+    /// `->`, which ends a resolvable's header.
+    ARROW,
 
     /// Text the lexer could not make into a token.
     ERROR_TOKEN,
@@ -150,6 +156,8 @@ pub enum SyntaxKind {
     COND_BINARY,
     /// `(c)`
     COND_PAREN,
+    /// `(level >= 1)`: a comparison of parameters (`SPEC.md` 6.8).
+    COND_COMPARE,
 
     /// A string, char, integer, float or boolean literal.
     LITERAL,
@@ -159,6 +167,12 @@ pub enum SyntaxKind {
     REFERENCE,
     /// `$name`: a constant the program gives (`SPEC.md` 6.1.4).
     CONSTANT,
+    /// `\level in 0..3, elite -> expr`: a resolvable (`SPEC.md` 6.8).
+    RESOLVABLE,
+    /// `level in 0..3 | 5` or `elite` in a resolvable's header.
+    PARAM,
+    /// `0..3`, `0..=2`, `5`, `"a"` or `true` in a parameter's bound.
+    PARAM_ALT,
     /// `Name? { entries }`
     BLOCK,
     /// `[a, b]`
@@ -271,6 +285,7 @@ const KINDS: [SyntaxKind; __LAST as usize] = [
     VARIANT_KW,
     SUPER_KW,
     SCOPE_KW,
+    IN_KW,
     L_BRACE,
     R_BRACE,
     L_BRACK,
@@ -303,6 +318,8 @@ const KINDS: [SyntaxKind; __LAST as usize] = [
     POUND,
     BANG,
     DOLLAR,
+    BACKSLASH,
+    ARROW,
     ERROR_TOKEN,
     DOCUMENT,
     ATTRIBUTE,
@@ -337,10 +354,14 @@ const KINDS: [SyntaxKind; __LAST as usize] = [
     COND_NOT,
     COND_BINARY,
     COND_PAREN,
+    COND_COMPARE,
     LITERAL,
     ID_EXPR,
     REFERENCE,
     CONSTANT,
+    RESOLVABLE,
+    PARAM,
+    PARAM_ALT,
     BLOCK,
     LIST_EXPR,
     TUPLE_EXPR,

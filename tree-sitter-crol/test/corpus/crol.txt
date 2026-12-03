@@ -569,3 +569,288 @@ r: &root.m[@a]
       (accessor
         (id_expr
           (id))))))
+
+==================
+Resolvables
+==================
+
++artillery: \level in 0..3 | 5, kind in "a" | r"b", elite -> Unit { hp: &level * 2 }
+a: \l in 0..=2 | -1..1 | -4 | -3..=-2, b in true | false, -> 1 + 2
+b: 1 + \in -> eq!(&in, 1)
+
+---
+
+(document
+  (entry
+    (target
+      (key
+        (identifier)))
+    (resolvable
+      (param
+        (identifier)
+        (param_alt
+          (integer)
+          (integer))
+        (param_alt
+          (integer)))
+      (param
+        (identifier)
+        (param_alt
+          (string))
+        (param_alt
+          (raw_string)))
+      (param
+        (identifier))
+      (block
+        (identifier)
+        (entry
+          (target
+            (key
+              (identifier)))
+          (binary_expr
+            (reference
+              (bind_name))
+            (literal
+              (integer)))))))
+  (entry
+    (target
+      (key
+        (identifier)))
+    (resolvable
+      (param
+        (identifier)
+        (param_alt
+          (integer)
+          (integer))
+        (param_alt
+          (integer)
+          (integer))
+        (param_alt
+          (integer))
+        (param_alt
+          (integer)
+          (integer)))
+      (param
+        (identifier)
+        (param_alt)
+        (param_alt))
+      (binary_expr
+        (literal
+          (integer))
+        (literal
+          (integer)))))
+  (entry
+    (target
+      (key
+        (identifier)))
+    (binary_expr
+      (literal
+        (integer))
+      (resolvable
+        (param
+          (identifier))
+        (macro_call
+          (identifier)
+          (arg_list
+            (reference
+              (bind_name))
+            (literal
+              (integer))))))))
+
+==================
+Resolvables: a header over lines, and `in` elsewhere
+==================
+
+a: \level in 0..3,
+    elite
+    -> 1
+in: in
+-b
+
+---
+
+(document
+  (entry
+    (target
+      (key
+        (identifier)))
+    (resolvable
+      (param
+        (identifier)
+        (param_alt
+          (integer)
+          (integer)))
+      (param
+        (identifier))
+      (literal
+        (integer))))
+  (entry
+    (target
+      (key
+        (identifier)))
+    (unit_name
+      (identifier)))
+  (remove_entry
+    (target
+      (key
+        (identifier)))))
+
+==================
+Comparisons in conditions
+==================
+
+a<(l == 2) | (k != "a") | (l + 1 < $max * 2) | (-l <= 0) | (l > 1) | (l >= 1)>: 1
+b<(a | b)>: 2
+c<((l) % 2 == 0) & !((d))>: 3
+
+---
+
+(document
+  (entry
+    (target
+      (key
+        (identifier))
+      (variant
+        (cond_binary
+          (cond_binary
+            (cond_binary
+              (cond_binary
+                (cond_binary
+                  (cond_compare
+                    (unit_name
+                      (identifier))
+                    (literal
+                      (integer)))
+                  (cond_compare
+                    (unit_name
+                      (identifier))
+                    (literal
+                      (string))))
+                (cond_compare
+                  (binary_expr
+                    (unit_name
+                      (identifier))
+                    (literal
+                      (integer)))
+                  (binary_expr
+                    (constant
+                      (identifier))
+                    (literal
+                      (integer)))))
+              (cond_compare
+                (prefix_expr
+                  (unit_name
+                    (identifier)))
+                (literal
+                  (integer))))
+            (cond_compare
+              (unit_name
+                (identifier))
+              (literal
+                (integer))))
+          (cond_compare
+            (unit_name
+              (identifier))
+            (literal
+              (integer))))))
+    (literal
+      (integer)))
+  (entry
+    (target
+      (key
+        (identifier))
+      (variant
+        (cond_paren
+          (cond_binary
+            (cond_name
+              (identifier))
+            (cond_name
+              (identifier))))))
+    (literal
+      (integer)))
+  (entry
+    (target
+      (key
+        (identifier))
+      (variant
+        (cond_binary
+          (cond_compare
+            (binary_expr
+              (paren_expr
+                (unit_name
+                  (identifier)))
+              (literal
+                (integer)))
+            (literal
+              (integer)))
+          (cond_not
+            (cond_paren
+              (cond_paren
+                (cond_name
+                  (identifier))))))))
+    (literal
+      (integer))))
+
+==================
+Comparisons in conditions, with a variant name
+==================
+
++u: \level in 0..3, elite -> Unit {
+  hp: 10
+  hp<(level >= 1) & elite>: 20
+  <prod + (level < 2)> { hp: 5 }
+}
+
+---
+
+(document
+  (entry
+    (target
+      (key
+        (identifier)))
+    (resolvable
+      (param
+        (identifier)
+        (param_alt
+          (integer)
+          (integer)))
+      (param
+        (identifier))
+      (block
+        (identifier)
+        (entry
+          (target
+            (key
+              (identifier)))
+          (literal
+            (integer)))
+        (entry
+          (target
+            (key
+              (identifier))
+            (variant
+              (cond_binary
+                (cond_compare
+                  (unit_name
+                    (identifier))
+                  (literal
+                    (integer)))
+                (cond_name
+                  (identifier)))))
+          (literal
+            (integer)))
+        (variant_block
+          (variant
+            (cond_name
+              (identifier))
+            (cond_compare
+              (unit_name
+                (identifier))
+              (literal
+                (integer))))
+          (entry
+            (target
+              (key
+                (identifier)))
+            (literal
+              (integer))))))))

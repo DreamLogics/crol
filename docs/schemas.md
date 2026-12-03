@@ -24,7 +24,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-crol = { version = "0.4", features = ["derive"] }
+crol = { version = "0.5", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 ```
 
@@ -78,8 +78,10 @@ fn one() -> u32 {
 
 Every type reachable from the root must implement `crol::Schema`. `crol`
 provides it for the scalars, `String`, `Option`, `Box`, `Rc`, `Arc`, `Cow`, the
-standard collections, `IndexMap`, tuples, arrays, `PathBuf`, `Duration` and
-`crol::Id`. For a type from another crate, such as a `chrono` date, say what it
+standard collections, `IndexMap`, tuples, arrays, `PathBuf`, `Duration`,
+`crol::Id`, `crol::IdOr` and `crol::Resolvable`. A `Resolvable<K, T>` is recorded
+as `Resolvable(K, T)`, and tools check a [resolvable's](language.md#resolvables)
+header against `K` and each alternative against `T`. For a type from another crate, such as a `chrono` date, say what it
 looks like in the data, with [`#[crol(schema = String)]`](#attributes) or
 `#[crol(schema = any)]`.
 
@@ -106,7 +108,7 @@ Commit the result. It is a CROL file, sorted so that it gives small diffs:
 
 ```console
 $ head -n 12 crol/schema.crol
-#![schema("crate:crol@0.4")]
+#![schema("crate:crol@0.5")]
 
 Schema {
     format: 1,

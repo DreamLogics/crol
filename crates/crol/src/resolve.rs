@@ -557,7 +557,9 @@ impl<'a> Types<'a> {
         let mut ty = ty.clone();
         for _ in 0..MAX_WRAPPERS {
             match ty {
-                TypeExpr::Option(inner) | TypeExpr::IdOr(_, inner) => ty = *inner,
+                TypeExpr::Option(inner)
+                | TypeExpr::IdOr(_, inner)
+                | TypeExpr::Resolvable(_, inner) => ty = *inner,
                 TypeExpr::Named(ref path) => match self.schema.get(path) {
                     Some(
                         TypeDef::Newtype { inner, scope, .. }
@@ -591,7 +593,9 @@ impl<'a> Types<'a> {
         for _ in 0..MAX_WRAPPERS {
             match ty {
                 // The reserved name of `IdOr` is no type name (`SPEC.md` 10.2).
-                TypeExpr::Option(inner) | TypeExpr::IdOr(_, inner) => ty = inner,
+                TypeExpr::Option(inner)
+                | TypeExpr::IdOr(_, inner)
+                | TypeExpr::Resolvable(_, inner) => ty = inner,
                 TypeExpr::Map(..) => return names.of_map(written),
                 TypeExpr::Named(path) => match self.schema.get(path) {
                     Some(
@@ -644,7 +648,12 @@ impl<'a> Types<'a> {
         for _ in 0..MAX_WRAPPERS {
             match (&ty, step) {
                 // A step goes into a value written in place, never an id.
-                (TypeExpr::Option(inner) | TypeExpr::IdOr(_, inner), _) => ty = (**inner).clone(),
+                (
+                    TypeExpr::Option(inner)
+                    | TypeExpr::IdOr(_, inner)
+                    | TypeExpr::Resolvable(_, inner),
+                    _,
+                ) => ty = (**inner).clone(),
                 (TypeExpr::Map(_, item), DataStep::Key(_)) => return Some((**item).clone()),
                 (
                     TypeExpr::List(item) | TypeExpr::Set(item) | TypeExpr::Array(item, _),

@@ -1,7 +1,7 @@
 id = "crol"
 name = "CROL"
 description = "CROL, the Composable Rust Object Language: syntax highlighting and the crol language server."
-version = "0.4.1"
+version = "0.5.0"
 schema_version = 1
 authors = ["DreamLogics"]
 repository = "https://github.com/DreamLogics/crol"
@@ -9,7 +9,7 @@ languages = ["languages/crol"]
 
 [grammars.crol]
 repository = "https://github.com/DreamLogics/crol"
-rev = "5c63fc38c2393ae1440eec4ac5426694706f9f48"
+rev = "a117889fd97fcaf0409fb849be9b6ec7218709bc"
 path = "tree-sitter-crol"
 
 [language_servers.crol]

@@ -22,7 +22,9 @@ use crate::constants::Constants;
 use crate::diagnostic::Diagnostic;
 use crate::ir::*;
 use crate::source::Span;
-use crate::value::{IdPath, Key, KeyRef, Keyed, Value, ValueKind, format_float};
+use crate::value::{
+    IdPath, Key, KeyRef, Keyed, Resolvable, ResolvableParam, Value, ValueKind, format_float,
+};
 use crate::variants::{Context, Variants};
 
 /// The most cells being computed at once, so that deeply nested references
@@ -82,6 +84,10 @@ enum Fail {
     Missing(Span, String),
     /// An error, already reported, or a dependency on one.
     Poison,
+    /// An operation met a resolvable whose parameters the alternative here
+    /// does not give (`SPEC.md` 6.8): the value at the nearest place is a
+    /// resolvable over them, each alternative evaluated again there.
+    Lift(Rc<ResolvableShape>),
 }
 
 impl From<Poisoned> for Fail {
@@ -121,6 +127,52 @@ enum Job {
     Key(Arc<str>),
     /// A literal: see `State::Literal`.
     Literal(ExprId),
+    /// An alternative of a resolvable: the value at `home` in `context`,
+    /// with the parameters given these values (`SPEC.md` 6.8).
+    Alternative {
+        home: Location,
+        context: usize,
+        names: Rc<[Arc<str>]>,
+        values: Rc<[ParamValue]>,
+        span: Span,
+    },
+    /// The whole root of a context of an alternative, which holds only the
+    /// keys it evaluates again: made when something reads all of it.
+    FullRoot(usize),
+}
+
+/// A resolvable's shape: an alternative for each combination of its
+/// parameters' values, each computed when it is read.
+struct ResolvableShape {
+    header: Arc<Header>,
+    alternatives: Vec<Lazy>,
+    /// Where it was made and in which context, for an alternative outside
+    /// its domain that a later header asks for. `None` for a value from
+    /// outside.
+    origin: Option<(Location, usize)>,
+}
+
+/// The values of a resolvable's parameters in an alternative being
+/// evaluated, and where the resolvable is (`SPEC.md` 6.8).
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Assigned {
+    anchor: Anchor,
+    steps: Rc<[Step]>,
+    names: Rc<[Arc<str>]>,
+    values: Rc<[ParamValue]>,
+}
+
+/// What a context assigns, innermost resolvable last.
+type Assignments = Rc<[Assigned]>;
+
+/// The value of the parameter `name` in `assignments`, the innermost first.
+fn assigned<'a>(assignments: &'a [Assigned], name: &str) -> Option<&'a ParamValue> {
+    assignments.iter().rev().find_map(|a| {
+        a.names
+            .iter()
+            .position(|n| &**n == name)
+            .map(|i| &a.values[i])
+    })
 }
 
 impl Cell {
@@ -154,11 +206,13 @@ enum Shape {
     UnitName(Arc<str>),
     Named(Arc<str>, Vec<Lazy>),
     Keyed(Box<KeyedShape>),
+    Resolvable(Rc<ResolvableShape>),
 }
 
 impl Shape {
     fn kind_name(&self) -> &'static str {
         match self {
+            Shape::Resolvable(_) => "a resolvable",
             Shape::Unit => "the unit value",
             Shape::Bool(_) => "a boolean",
             Shape::Int(_) => "an integer",
@@ -344,9 +398,26 @@ fn outline(shaped: &Shaped) -> Value {
         Shape::Named(name, _) => ValueKind::NamedTuple(name.clone(), Vec::new()),
         Shape::List(_) => ValueKind::List(Vec::new()),
         Shape::Tuple(_) => ValueKind::Tuple(Vec::new()),
+        Shape::Resolvable(resolvable) => ValueKind::Resolvable(Box::new(Resolvable {
+            params: resolvable_params(&resolvable.header),
+            values: Vec::new(),
+            alternatives: Vec::new(),
+        })),
         _ => ValueKind::Unit,
     };
     Value::new(kind, shaped.span)
+}
+
+/// A header's parameters, as a [`Resolvable`] value has them.
+fn resolvable_params(header: &Header) -> Vec<ResolvableParam> {
+    header
+        .params
+        .iter()
+        .map(|p| ResolvableParam {
+            name: p.name.clone(),
+            values: p.values.clone(),
+        })
+        .collect()
 }
 
 /// A step from a value to one it holds, on the way to a place
@@ -514,7 +585,7 @@ struct VBindLink {
 
 /// What a location starts from, so that it can be found again in another
 /// context (`SPEC.md` 8.4).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Anchor {
     Root,
     Template(BindId),
@@ -905,6 +976,19 @@ pub(crate) struct Evaluator<'ir> {
     /// that `??` catches it, but a warning where nothing does (`SPEC.md`
     /// 12.5).
     absent: std::collections::HashSet<Span>,
+    /// The index of each context's state, by its variants and what it
+    /// assigns to parameters.
+    context_index: std::collections::HashMap<(Context, Assignments), usize>,
+    /// A value-mode document's expression, which a context of an
+    /// alternative evaluates again.
+    value_root: Option<ExprId>,
+    /// The comparisons in conditions whose errors are reported, so that each
+    /// is reported once.
+    cond_errors: std::collections::HashSet<(Span, String)>,
+    /// The operations with a condition on parameters that applied in some
+    /// alternative, so that those that apply in none are a warning
+    /// (`SPEC.md` 6.8).
+    applied: std::collections::HashSet<usize>,
 }
 
 /// What `?target` entries met with seals (`SPEC.md` 5.4), gathered over
@@ -991,6 +1075,18 @@ struct ContextState {
     templates: VBinds,
     /// The keys that can differ from the base, if that was found out.
     varying: Option<std::collections::HashSet<Arc<str>>>,
+    /// What the context assigns to parameters (`SPEC.md` 6.8).
+    assignments: Assignments,
+    /// For a context of an alternative in data mode: the context it comes
+    /// from, which has the same variants and assigns nothing, and the root
+    /// keys it evaluates again, those an assignment is in. It reads every
+    /// other key from where it comes from.
+    partial: Option<Partial>,
+}
+
+struct Partial {
+    parent: usize,
+    keys: FastMap<Arc<str>, Option<Slot>>,
 }
 
 /// What a computed cell holds.
@@ -1115,6 +1211,26 @@ fn shaped_from(value: &Value, at: Option<Span>) -> Rc<Shaped> {
         ValueKind::List(items) => Shape::List(cells(items)),
         ValueKind::Tuple(items) => Shape::Tuple(cells(items)),
         ValueKind::NamedTuple(n, items) => Shape::Named(n.clone(), cells(items)),
+        ValueKind::Resolvable(resolvable) => Shape::Resolvable(Rc::new(ResolvableShape {
+            header: Arc::new(Header {
+                params: resolvable
+                    .params
+                    .iter()
+                    .map(|p| crate::ir::Param {
+                        name: p.name.clone(),
+                        values: p.values.clone(),
+                        span: span_of(value),
+                    })
+                    .collect(),
+                span: span_of(value),
+            }),
+            alternatives: resolvable
+                .alternatives
+                .iter()
+                .map(|&i| Cell::done(shaped_from(&resolvable.values[i], at)))
+                .collect(),
+            origin: None,
+        })),
         ValueKind::Keyed(keyed) => Shape::Keyed(Box::new(KeyedShape {
             // A value from outside has no place: its id keys are as written.
             ids: keyed
@@ -1211,6 +1327,10 @@ pub(crate) fn evaluate(
         scope_cache: None,
         seals: SealNotes::default(),
         absent: std::collections::HashSet::new(),
+        context_index: std::collections::HashMap::new(),
+        value_root: None,
+        cond_errors: std::collections::HashSet::new(),
+        applied: std::collections::HashSet::new(),
     };
     let root_cell = Rc::new(Cell {
         state: RefCell::new(State::Running),
@@ -1241,7 +1361,13 @@ pub(crate) fn evaluate(
         chain: None,
         templates: None,
         varying: None,
+        assignments: Rc::from([]),
+        partial: None,
     });
+    evaluator
+        .context_index
+        .insert((Context::base(), Rc::from([])), 0);
+    evaluator.value_root = Some(root);
     let span = ir.exprs[root].span;
     let value = evaluator.full_value(&root_cell, span, &mut Vec::new()).ok();
     let place = evaluator.contexts[0].root.clone();
@@ -1390,6 +1516,10 @@ pub(crate) struct PlanData {
     keys: IndexMap<Arc<str>, KeyPlan>,
     /// For each root key, the keys whose value it reads late.
     dependents: std::collections::HashMap<Arc<str>, Vec<Arc<str>>>,
+    /// Whether the data has a resolvable (`SPEC.md` 6.8), whose
+    /// alternatives are contexts of their own that the cells of other
+    /// contexts may hold.
+    pub(crate) resolvables: bool,
 }
 
 /// What a key's operations read, found from their expressions.
@@ -1504,6 +1634,7 @@ fn collect_reads(
         ExprKind::Neg(operand) | ExprKind::Not(operand) | ExprKind::Scope(operand) => {
             collect_reads(ir, *operand, depth, templates, out)
         }
+        ExprKind::Resolvable(resolvable) => collect_reads(ir, resolvable.1, depth, templates, out),
         ExprKind::Binary(op, lhs, rhs) => {
             out.copies |= matches!(op, BinOp::Merge | BinOp::MergeShallow);
             collect_reads(ir, *lhs, depth, templates, out);
@@ -1618,8 +1749,16 @@ pub(crate) fn evaluate_data_threaded(
     // list of contexts is for the evaluation in order to report. A reference
     // to another context makes contexts depend on each other (`SPEC.md`
     // 8.4), so they are evaluated together.
+    // The alternatives of resolvables are contexts too, which the base's
+    // values hold.
     let planned = match plan.evaluated_contexts(input) {
-        Ok(planned) if planned.len() > 2 && !plan.keys.values().any(|k| k.reads.switch) => planned,
+        Ok(planned)
+            if planned.len() > 2
+                && !plan.resolvables
+                && !plan.keys.values().any(|k| k.reads.switch) =>
+        {
+            planned
+        }
         _ => return in_order(ir, input, &plan, diagnostics),
     };
     // What making the plan found, for the evaluation that reports it.
@@ -1855,6 +1994,10 @@ fn evaluate_raw(
         scope_cache: None,
         seals: SealNotes::default(),
         absent: std::collections::HashSet::new(),
+        context_index: std::collections::HashMap::new(),
+        value_root: None,
+        cond_errors: std::collections::HashSet::new(),
+        applied: std::collections::HashSet::new(),
     };
     // Errors in the static structure of the chains are reported once.
     evaluator.check_chains(input, &planned, None);
@@ -1875,8 +2018,9 @@ fn evaluate_raw(
     };
 
     // What a context evaluates is not needed once it is done, unless a
-    // reference reads another context, which may be in a cell of the base.
-    let forget = !plan.keys.values().any(|key| key.reads.switch);
+    // reference reads another context, which may be in a cell of the base,
+    // as an alternative of a resolvable is.
+    let forget = !plan.resolvables && !plan.keys.values().any(|key| key.reads.switch);
     // Nor is what a root key of the base holds, unless something reads it.
     evaluator.evict =
         input.known_base.is_none() && forget && !plan.keys.values().any(|key| key.reads.whole);
@@ -1991,6 +2135,24 @@ fn evaluate_raw(
             });
         }
     }
+    // An entry on parameters that applies in no alternative, as one that a
+    // later header has left behind (`SPEC.md` 6.8). Only an evaluation of
+    // every context and alternative knows.
+    if input.only.is_none() && input.known_base.is_none() && found.is_empty() {
+        let mut warned = std::collections::HashSet::new();
+        for (i, condition) in plan.conditions.iter().enumerate() {
+            let op = &plan.ops[i];
+            if condition.as_ref().is_some_and(Resolved::has_params)
+                && !evaluator.applied.contains(&i)
+                && warned.insert(op.span)
+            {
+                diagnostics.push(Diagnostic::warning(
+                    op.span,
+                    "this entry applies in no alternative: no resolvable here has values of its parameters that make its condition hold",
+                ));
+            }
+        }
+    }
     let variants = plan.variants.clone();
     (
         Some(DataResult {
@@ -2046,9 +2208,11 @@ pub(crate) fn evaluate_again(
     }
     let mut diagnostics = Vec::new();
     let plan = DataPlan::new(ir, input, &mut diagnostics)?;
-    // A reference to another context makes contexts depend on each other.
+    // A reference to another context makes contexts depend on each other,
+    // and so do the alternatives of resolvables.
     if !diagnostics.is_empty()
         || plan.variants != *variants
+        || plan.resolvables
         || plan.keys.values().any(|key| key.reads.switch)
     {
         return None;
@@ -2107,6 +2271,10 @@ pub(crate) fn evaluate_again(
         scope_cache: None,
         seals: SealNotes::default(),
         absent: std::collections::HashSet::new(),
+        context_index: std::collections::HashMap::new(),
+        value_root: None,
+        cond_errors: std::collections::HashSet::new(),
+        applied: std::collections::HashSet::new(),
     };
     // The chains of the other keys are as they were, and had no errors.
     evaluator.check_chains(input, &planned, Some(dirty));
@@ -2264,6 +2432,9 @@ pub enum PathStep {
     Element(usize),
     /// `[3]`: an integer key, or a list index.
     Accessor(i128),
+    /// `<(level == 1) & (elite == true)>`: an alternative of the resolvable
+    /// here (`SPEC.md` 6.8), by the value of each of its parameters.
+    Alternative(Vec<(String, ParamValue)>),
 }
 
 impl PathStep {
@@ -2286,6 +2457,21 @@ pub fn value_at_path<'v>(value: &'v Value, path: &[PathStep]) -> Option<&'v Valu
             value = single_payload_value(value);
         }
         value = match (&value.kind, step) {
+            (ValueKind::Resolvable(resolvable), PathStep::Alternative(values)) => {
+                let key: Option<Vec<ParamValue>> = resolvable
+                    .params
+                    .iter()
+                    .map(|p| {
+                        values
+                            .iter()
+                            .find(|(n, _)| **n == *p.name)
+                            .map(|(_, v)| v.clone())
+                    })
+                    .collect();
+                resolvable.get(&key?)?
+            }
+            // An alternative is resolved already where it is evaluated.
+            (_, PathStep::Alternative(_)) => value,
             (ValueKind::Keyed(keyed), PathStep::Field(name)) => {
                 keyed.entries.get(&KeyRef::Str(name))?
             }
@@ -2397,6 +2583,10 @@ pub(crate) fn explain_planned(
         scope_cache: None,
         seals: SealNotes::default(),
         absent: std::collections::HashSet::new(),
+        context_index: std::collections::HashMap::new(),
+        value_root: None,
+        cond_errors: std::collections::HashSet::new(),
+        applied: std::collections::HashSet::new(),
     };
     let id = evaluator.context_state(&context);
     Ok(requests
@@ -2417,7 +2607,36 @@ fn explain_key(
     let Some((key, key_plan)) = plan.keys.get_key_value(key) else {
         return Vec::new();
     };
-    let order = plan.chain(key_plan, context);
+    // An alternative in the path: the chain as it is evaluated there.
+    let mut assignments = Vec::new();
+    let mut steps_so_far = vec![Step::Key(Key::Str(key.clone()))];
+    for step in path {
+        match step {
+            PathStep::Alternative(values) => assignments.push(Assigned {
+                anchor: Anchor::Root,
+                steps: steps_so_far.clone().into(),
+                names: values.iter().map(|(n, _)| Arc::from(n.as_str())).collect(),
+                values: values.iter().map(|(_, v)| v.clone()).collect(),
+            }),
+            PathStep::Field(name) => steps_so_far.push(Step::Key(Key::Str(name.as_str().into()))),
+            PathStep::Element(i) => steps_so_far.push(Step::Index(*i)),
+            PathStep::Accessor(i) => steps_so_far.push(Step::Accessor(*i)),
+        }
+    }
+    let (id, order) = if assignments.is_empty() {
+        (id, plan.chain(key_plan, context))
+    } else {
+        let assignments: Assignments = assignments.into();
+        let id = evaluator.context_state_with(context, &assignments);
+        let lookup = |name: &str| assigned(&assignments, name).cloned();
+        let order = plan.chain_in(
+            key_plan,
+            context,
+            Some((&lookup, evaluator.constants)),
+            &mut Vec::new(),
+        );
+        (id, order)
+    };
     let root = evaluator.contexts[id].root.clone();
     let templates = evaluator.contexts[id].templates.clone();
     let chain = Some(Rc::new(ChainLink {
@@ -2426,9 +2645,13 @@ fn explain_key(
         name: None,
         next: None,
     }));
+    let place: Vec<&PathStep> = path
+        .iter()
+        .filter(|step| !matches!(step, PathStep::Alternative(_)))
+        .collect();
     let relevant = |op: &RootOp| {
         let op_path: Vec<PathStep> = op.path.iter().filter_map(PathStep::from_selector).collect();
-        op_path.iter().zip(path).all(|(a, b)| a == b)
+        op_path.iter().zip(&place).all(|(a, b)| a == *b)
     };
     let mut steps = Vec::new();
     for (n, &i) in order.iter().enumerate() {
@@ -2486,6 +2709,15 @@ impl<'a> DataPlan<'a> {
                 condition.names(&mut names);
             }
         }
+        // The parameters of every resolvable, none of which may be named
+        // like a variant (`SPEC.md` 6.8).
+        let mut params: Vec<(Arc<str>, Span)> = Vec::new();
+        for expr in ir.exprs.iter() {
+            if let ExprKind::Resolvable(resolvable) = &expr.kind {
+                params.extend(resolvable.0.params.iter().map(|p| (p.name.clone(), p.span)));
+            }
+        }
+        let resolvables = !params.is_empty();
         for defaults in input.root_defaults {
             if let Some(condition) = &defaults.condition {
                 condition.names(&mut names);
@@ -2515,9 +2747,23 @@ impl<'a> DataPlan<'a> {
         }
         for (name, span) in &names {
             if variants.id(name).is_none() {
+                let is_param = params.iter().any(|(p, _)| p == name);
+                let message = if is_param {
+                    format!(
+                        "unknown variant `{name}`; a boolean parameter outside its resolvable's body is compared: `({name} == true)`"
+                    )
+                } else {
+                    format!("unknown variant `{name}`")
+                };
+                diagnostics.push(Diagnostic::error(*span, message));
+            }
+        }
+        let mut reported_params = std::collections::HashSet::new();
+        for (name, span) in &params {
+            if variants.id(name).is_some() && reported_params.insert(*span) {
                 diagnostics.push(Diagnostic::error(
                     *span,
-                    format!("unknown variant `{name}`"),
+                    format!("the parameter `{name}` is named like a variant"),
                 ));
             }
         }
@@ -2546,7 +2792,7 @@ impl<'a> DataPlan<'a> {
                 .zip(conditions.iter().chain(&root_defaults))
             {
                 if let Some(condition) = condition
-                    && !all.iter().any(|c| condition.holds(c))
+                    && !all.iter().any(|c| condition.may_hold(c))
                     && reported.insert(condition.normalized())
                 {
                     diagnostics.push(Diagnostic::error(
@@ -2583,6 +2829,9 @@ impl<'a> DataPlan<'a> {
             let mut reads = Reads::default();
             for &i in &list {
                 reads.whole |= has_id(&input.ops[i].path);
+                if let Some(condition) = &input.ops[i].condition {
+                    condition.constants(&mut reads.constants);
+                }
                 if let Some(value) = input.ops[i].value {
                     collect_reads(
                         ir,
@@ -2638,6 +2887,7 @@ impl<'a> DataPlan<'a> {
                 root_defaults,
                 keys,
                 dependents,
+                resolvables,
             }),
         })
     }
@@ -2660,10 +2910,11 @@ impl<'a> DataPlan<'a> {
         let mut queue = Vec::new();
         let base = Context::base();
         for (key, plan) in &self.keys {
+            // A condition on parameters alone holds alike in every context.
             let conditional = plan.conditional.iter().any(|&i| {
                 self.conditions[i]
                     .as_ref()
-                    .is_some_and(|c| c.holds(context) || c.holds(&base))
+                    .is_some_and(|c| c.has_variants() && (c.may_hold(context) || c.may_hold(&base)))
             });
             if conditional || plan.reads.switch {
                 varying.insert(key.clone());
@@ -2794,7 +3045,7 @@ impl<'a> DataPlan<'a> {
                     Some(&met) => met,
                     None => {
                         let holds = |c: &Option<Resolved>, context: &Context| {
-                            c.as_ref().is_none_or(|c| c.holds(context))
+                            c.as_ref().is_none_or(|c| c.may_hold(context))
                         };
                         let met = contexts()
                             .iter()
@@ -2814,14 +3065,42 @@ impl<'a> DataPlan<'a> {
     /// A key's operations in a context: the base ones, then those whose
     /// condition holds, by specificity (`SPEC.md` 8.3).
     fn chain(&self, key: &KeyPlan, context: &Context) -> Vec<usize> {
+        self.chain_in(key, context, None, &mut Vec::new())
+    }
+
+    /// [`chain`](Self::chain), in an alternative that gives parameters
+    /// values, and the constants comparisons read (`SPEC.md` 6.8). What a
+    /// comparison cannot compare is in `errors`.
+    #[allow(clippy::type_complexity)]
+    fn chain_in(
+        &self,
+        key: &KeyPlan,
+        context: &Context,
+        params: Option<(&dyn Fn(&str) -> Option<ParamValue>, &Constants)>,
+        errors: &mut Vec<crate::cond::CondError>,
+    ) -> Vec<usize> {
         let mut conditional: Vec<(usize, usize)> = key
             .conditional
             .iter()
             .filter_map(|&i| {
                 let condition = self.conditions[i].as_ref()?;
-                condition
-                    .holds(context)
-                    .then(|| (condition.specificity(&self.variants), i))
+                let holds = match params {
+                    Some((lookup, constants)) if condition.has_params() => {
+                        let mut error = None;
+                        let holds = condition.holds_with(context, lookup, constants, &mut error);
+                        if let Some((span, message)) = error {
+                            let span = if span.is_detached() {
+                                self.ops[i].span
+                            } else {
+                                span
+                            };
+                            errors.push((span, message));
+                        }
+                        holds
+                    }
+                    _ => condition.holds(context),
+                };
+                holds.then(|| (condition.specificity(&self.variants), i))
             })
             .collect();
         // Stable, so equal specificities keep the order of `SPEC.md` 7.2.
@@ -2873,6 +3152,7 @@ impl Evaluator<'_> {
         }
         all.truncate(kept);
         self.contexts.truncate(contexts);
+        self.context_index.retain(|_, i| *i < contexts);
     }
 
     /// A pending cell, which the evaluator keeps (see `cells`).
@@ -2880,11 +3160,18 @@ impl Evaluator<'_> {
         let expr = match &job {
             Job::Expr { expr, .. } => Some(*expr),
             Job::Literal(expr) => Some(*expr),
-            Job::Path { .. } | Job::Merge { .. } | Job::Key(_) => None,
+            Job::Path { .. }
+            | Job::Merge { .. }
+            | Job::Key(_)
+            | Job::Alternative { .. }
+            | Job::FullRoot(_) => None,
         };
         let context = match &job {
             Job::Expr { env, .. } => env.context,
-            Job::Path { context, .. } | Job::Merge { context, .. } => *context,
+            Job::Path { context, .. }
+            | Job::Merge { context, .. }
+            | Job::Alternative { context, .. } => *context,
+            Job::FullRoot(id) => *id,
             Job::Key(_) | Job::Literal(_) => 0,
         };
         let cell = Rc::new(Cell {
@@ -3158,8 +3445,19 @@ fn check_variant_keys(
 impl Evaluator<'_> {
     /// The index of a context's state, evaluating its root if it is new.
     fn context_state(&mut self, context: &Context) -> usize {
-        if let Some(i) = self.contexts.iter().position(|c| c.context == *context) {
+        self.context_state_with(context, &Rc::from([]))
+    }
+
+    /// The index of the state of a context and an alternative.
+    fn context_state_with(&mut self, context: &Context, assignments: &Assignments) -> usize {
+        if let Some(&i) = self
+            .context_index
+            .get(&(context.clone(), assignments.clone()))
+        {
             return i;
+        }
+        if !assignments.is_empty() {
+            return self.alternative_state(context, assignments);
         }
         let id = self.contexts.len();
         let root_cell = Rc::new(Cell {
@@ -3185,7 +3483,11 @@ impl Evaluator<'_> {
             chain: chain.clone(),
             templates: None,
             varying: None,
+            assignments: Rc::from([]),
+            partial: None,
         });
+        self.context_index
+            .insert((context.clone(), Rc::from([])), id);
         let plan = self.plan.expect("only data mode has more than one context");
         let templates = self.bind_cells(plan.templates, &chain, None, id, true);
         self.contexts[id].templates = templates.clone();
@@ -3271,6 +3573,390 @@ impl Evaluator<'_> {
         })));
         self.contexts[id].varying = shared.map(|(varying, _)| varying);
         id
+    }
+
+    /// The state of a context of an alternative (`SPEC.md` 6.8). In data
+    /// mode it evaluates again only the root keys an assignment is in, and
+    /// reads the others from the context with the same variants; in value
+    /// mode it evaluates the document again.
+    fn alternative_state(&mut self, context: &Context, assignments: &Assignments) -> usize {
+        let parent = self
+            .plan
+            .is_some()
+            .then(|| self.context_state_with(context, &Rc::from([])));
+        let id = self.contexts.len();
+        let root_cell = Rc::new(Cell {
+            state: RefCell::new(State::Running),
+            expr: None,
+            location: None,
+            born: 0,
+            context: context_tag(id),
+        });
+        self.cells.borrow_mut().push(root_cell.clone());
+        let root = root_location(&root_cell);
+        let chain = Some(Rc::new(ChainLink {
+            location: Some(root.clone()),
+            bind_root: false,
+            name: None,
+            next: None,
+        }));
+        self.contexts.push(ContextState {
+            context: context.clone(),
+            root_cell: root_cell.clone(),
+            root: root.clone(),
+            chain: chain.clone(),
+            templates: None,
+            varying: None,
+            assignments: assignments.clone(),
+            partial: None,
+        });
+        self.context_index
+            .insert((context.clone(), assignments.clone()), id);
+        let (Some(plan), Some(parent)) = (self.plan, parent) else {
+            // Value mode: the document again, in this context.
+            let expr = self.value_root.expect("value mode has its expression");
+            *root_cell.state.borrow_mut() = State::Pending(Box::new(Job::Expr {
+                expr,
+                env: Env {
+                    chain: None,
+                    here: Some(root),
+                    below: Below::Missing,
+                    outer_below: Below::Missing,
+                    merge: false,
+                    vbinds: None,
+                    context: id,
+                    closed: None,
+                },
+            }));
+            return id;
+        };
+        // Templates are read where the alternative comes from, unless one of
+        // them is the resolvable.
+        let templates = if assignments
+            .iter()
+            .any(|a| matches!(a.anchor, Anchor::Template(_)))
+        {
+            self.bind_cells(plan.templates, &chain, None, id, true)
+        } else {
+            self.contexts[parent].templates.clone()
+        };
+        self.contexts[id].templates = templates.clone();
+        let mut keys: FastMap<Arc<str>, Option<Slot>> = FastMap::default();
+        for a in assignments.iter() {
+            if let (Anchor::Root, Some(Step::Key(Key::Str(key)))) = (a.anchor, a.steps.first())
+                && plan.keys.contains_key(key)
+            {
+                keys.insert(key.clone(), None);
+            }
+        }
+        // Placed before the chains are applied, so that what they read of
+        // themselves is found.
+        self.contexts[id].partial = Some(Partial {
+            parent,
+            keys: keys.clone(),
+        });
+        *root_cell.state.borrow_mut() = State::Pending(Box::new(Job::FullRoot(id)));
+        for key in keys.keys() {
+            let lookup = |name: &str| {
+                assignments
+                    .iter()
+                    .rev()
+                    .filter(|a| {
+                        a.anchor == Anchor::Root
+                            && matches!(a.steps.first(), Some(Step::Key(Key::Str(k))) if k == key)
+                    })
+                    .find_map(|a| {
+                        a.names
+                            .iter()
+                            .position(|n| &**n == name)
+                            .map(|i| a.values[i].clone())
+                    })
+            };
+            let mut errors = Vec::new();
+            let order = plan.chain_in(
+                &plan.keys[&**key],
+                context,
+                Some((&lookup, self.constants)),
+                &mut errors,
+            );
+            for (span, message) in errors {
+                if self.cond_errors.insert((span, message.clone())) {
+                    self.report(Diagnostic::error(span, message));
+                }
+            }
+            self.applied.extend(order.iter().copied().filter(|&i| {
+                plan.conditions[i]
+                    .as_ref()
+                    .is_some_and(Resolved::has_params)
+            }));
+            let slot = self
+                .apply_chain(key, &order, &chain, &root, &templates, id)
+                .map(|(_, slot)| slot);
+            if let Some(partial) = &mut self.contexts[id].partial {
+                partial.keys.insert(key.clone(), slot);
+            }
+        }
+        id
+    }
+
+    /// The whole root of a context of an alternative (`Job::FullRoot`):
+    /// where it comes from, with the keys it evaluates again.
+    fn full_root(&mut self, id: usize) -> Eval<Rc<Shaped>> {
+        let Some(partial) = &self.contexts[id].partial else {
+            unreachable!("only a context of an alternative has a partial root")
+        };
+        let (parent, keys) = (partial.parent, partial.keys.clone());
+        let parent_root = self.contexts[parent].root_cell.clone();
+        let shaped = self.force(&parent_root, Span::detached())?;
+        let Shape::Keyed(keyed) = &shaped.shape else {
+            unreachable!("a data-mode root is keyed")
+        };
+        let mut keyed = keyed.clone();
+        for (key, slot) in keys {
+            let key = Key::Str(key);
+            match slot {
+                Some(slot) => match keyed.slots.get_mut(&key) {
+                    Some(old) => *old = slot,
+                    None => {
+                        keyed.slots.insert(key, slot);
+                    }
+                },
+                None => {
+                    keyed.slots.shift_remove(&key);
+                }
+            }
+        }
+        Self::shaped(Shape::Keyed(keyed), shaped.span)
+    }
+
+    /// A resolvable over `header` at `home`, in `context`: each alternative
+    /// is the value at `home` in the context that gives its parameters
+    /// those values (`SPEC.md` 6.8).
+    fn resolvable_shape(
+        &mut self,
+        header: Arc<Header>,
+        home: Location,
+        context: usize,
+        span: Span,
+    ) -> Rc<Shaped> {
+        let names: Rc<[Arc<str>]> = header.names().cloned().collect();
+        let alternatives = header
+            .alternatives()
+            .into_iter()
+            .map(|values| {
+                self.cell(
+                    Job::Alternative {
+                        home: home.clone(),
+                        context,
+                        names: names.clone(),
+                        values: values.into(),
+                        span,
+                    },
+                    Some(home.clone()),
+                )
+            })
+            .collect();
+        Rc::new(Shaped {
+            shape: Shape::Resolvable(Rc::new(ResolvableShape {
+                header,
+                alternatives,
+                origin: Some((home, context)),
+            })),
+            span,
+        })
+    }
+
+    /// The value at `home` in the context of `context` that also gives
+    /// these parameters these values (`Job::Alternative`).
+    fn alternative(
+        &mut self,
+        home: &Location,
+        context: usize,
+        names: &Rc<[Arc<str>]>,
+        values: &Rc<[ParamValue]>,
+        span: Span,
+    ) -> Eval<Rc<Shaped>> {
+        if home.anchor == Anchor::Local {
+            return Err(self.fail(
+                span,
+                "a resolvable in a value bind inside a block has no alternatives of its own; make it a template, or the value of a key",
+            ));
+        }
+        let mut assignments: Vec<Assigned> = self.contexts[context].assignments.to_vec();
+        assignments.push(Assigned {
+            anchor: home.anchor,
+            steps: home.steps().into(),
+            names: names.clone(),
+            values: values.clone(),
+        });
+        let variants = self.contexts[context].context.clone();
+        let target = self.context_state_with(&variants, &assignments.into());
+        let mapped = self.map_location(home, target, span)?;
+        self.value_at(&mapped, span)
+    }
+
+    /// The values a context gives the parameters of `header`, if it gives
+    /// every one of them: an alternative of another resolvable over the
+    /// same parameters resolves this one at the same values.
+    fn covered(&self, header: &Header, context: usize) -> Option<Vec<ParamValue>> {
+        let assignments = &self.contexts.get(context)?.assignments;
+        if assignments.is_empty() {
+            return None;
+        }
+        header
+            .names()
+            .map(|name| assigned(assignments, name).cloned())
+            .collect()
+    }
+
+    /// Whether a resolvable's header at `here` is in an alternative of it:
+    /// the context assigns the parameters there, or every one of its own.
+    fn in_alternative(&self, header: &Header, env: &Env) -> bool {
+        let assignments = &self.contexts[env.context].assignments;
+        if assignments.is_empty() {
+            return false;
+        }
+        if let Some(here) = &env.here {
+            let steps = here.steps();
+            if assignments
+                .iter()
+                .any(|a| a.anchor == here.anchor && *a.steps == *steps)
+            {
+                return true;
+            }
+        }
+        header
+            .names()
+            .all(|name| assigned(assignments, name).is_some())
+    }
+
+    /// The alternative of a resolvable for these values of its parameters.
+    fn resolve_at(
+        &mut self,
+        resolvable: &ResolvableShape,
+        values: &[ParamValue],
+        span: Span,
+    ) -> Eval<Rc<Shaped>> {
+        let mut index = 0;
+        let mut inside = true;
+        for (param, value) in resolvable.header.params.iter().zip(values) {
+            match param.values.iter().position(|v| v == value) {
+                Some(at) => index = index * param.values.len() + at,
+                None => inside = false,
+            }
+        }
+        if inside {
+            let cell = resolvable.alternatives[index].clone();
+            return self.force(&cell, span);
+        }
+        match &resolvable.origin {
+            Some((home, context)) => {
+                let names: Rc<[Arc<str>]> = resolvable.header.names().cloned().collect();
+                let (home, context) = (home.clone(), *context);
+                self.alternative(&home, context, &names, &values.into(), span)
+            }
+            None => {
+                let described: Vec<String> = resolvable
+                    .header
+                    .names()
+                    .zip(values)
+                    .map(|(n, v)| format!("{n} = {v}"))
+                    .collect();
+                Err(self.fail(
+                    span,
+                    format!(
+                        "this resolvable has no alternative ({}); its header is `{}`",
+                        described.join(", "),
+                        resolvable.header.describe()
+                    ),
+                ))
+            }
+        }
+    }
+
+    /// Resolves a resolvable where the context gives its parameters.
+    fn settle_resolvable(
+        &mut self,
+        shaped: Rc<Shaped>,
+        context: usize,
+        span: Span,
+    ) -> Eval<Rc<Shaped>> {
+        let Shape::Resolvable(resolvable) = &shaped.shape else {
+            return Ok(shaped);
+        };
+        match self.covered(&resolvable.header, context) {
+            Some(values) => {
+                let resolvable = resolvable.clone();
+                self.resolve_at(&resolvable, &values, span)
+            }
+            None => Ok(shaped),
+        }
+    }
+
+    /// A value an operation can use: a resolvable is resolved where the
+    /// context being evaluated gives its parameters, and otherwise fails
+    /// with [`Fail::Lift`], so that the operation is done in each of its
+    /// alternatives (`SPEC.md` 6.8).
+    fn usable(&mut self, mut shaped: Rc<Shaped>) -> Eval<Rc<Shaped>> {
+        // Each step resolves the parameters of one resolvable, of which
+        // there are few: the context gives every one of them.
+        for _ in 0..=MAX_DEPTH {
+            let Shape::Resolvable(resolvable) = &shaped.shape else {
+                return Ok(shaped);
+            };
+            let resolvable = resolvable.clone();
+            let context = self.current_context();
+            match self.covered(&resolvable.header, context) {
+                Some(values) => shaped = self.resolve_at(&resolvable, &values, shaped.span)?,
+                None => return Err(Fail::Lift(resolvable)),
+            }
+        }
+        Err(self.fail(shaped.span, "resolvables are nested too deeply"))
+    }
+
+    /// The context of the cell being computed.
+    fn current_context(&self) -> usize {
+        self.stack
+            .last()
+            .map_or(0, |(cell, _)| cell.context as usize)
+    }
+
+    /// Finds a location again in the context `target`.
+    fn map_location(&mut self, location: &Location, target: usize, span: Span) -> Eval<Location> {
+        let mapped = match location.anchor {
+            Anchor::Root => self.contexts[target].root.clone(),
+            Anchor::Template(id) => {
+                let mut link = self.contexts[target].templates.as_ref();
+                let mut found = None;
+                while let Some(l) = link {
+                    if l.id == id {
+                        found = Some(Location {
+                            base: Rc::downgrade(&l.cell),
+                            anchor: Anchor::Template(id),
+                            name: location.name.clone(),
+                            path: None,
+                        });
+                        break;
+                    }
+                    link = l.next.as_ref();
+                }
+                match found {
+                    Some(found) => found,
+                    None => return Err(self.fail(span, "internal error: a template is missing")),
+                }
+            }
+            Anchor::Local => {
+                return Err(self.fail(
+                    span,
+                    "a value bind inside a block has no other contexts; use `&root` or a template",
+                ));
+            }
+        };
+        let mut mapped = mapped;
+        for step in location.steps() {
+            mapped = mapped.child(step);
+        }
+        Ok(mapped)
     }
 
     /// A cell that applies the chain of a root key of the base when it is
@@ -3737,40 +4423,10 @@ impl Evaluator<'_> {
         }
         let current = self.contexts[env.context].context.clone();
         let target = plan.variants.switch(&current, &changes);
-        let target = self.context_state(&target);
-        let mapped = match location.anchor {
-            Anchor::Root => self.contexts[target].root.clone(),
-            Anchor::Template(id) => {
-                let mut link = self.contexts[target].templates.as_ref();
-                let mut found = None;
-                while let Some(l) = link {
-                    if l.id == id {
-                        found = Some(Location {
-                            base: Rc::downgrade(&l.cell),
-                            anchor: Anchor::Template(id),
-                            name: location.name.clone(),
-                            path: None,
-                        });
-                        break;
-                    }
-                    link = l.next.as_ref();
-                }
-                match found {
-                    Some(found) => found,
-                    None => return Err(self.fail(span, "internal error: a template is missing")),
-                }
-            }
-            Anchor::Local => {
-                return Err(self.fail(
-                    span,
-                    "a value bind inside a block has no other contexts; use `&root` or a template",
-                ));
-            }
-        };
-        let mut mapped = mapped;
-        for step in location.steps() {
-            mapped = mapped.child(step);
-        }
+        // The alternative stays what it is.
+        let assignments = self.contexts[env.context].assignments.clone();
+        let target = self.context_state_with(&target, &assignments);
+        let mapped = self.map_location(&location, target, span)?;
         self.value_at(&mapped, span)
     }
 
@@ -3907,9 +4563,36 @@ impl Evaluator<'_> {
         }
         self.stack.push((cell.clone(), span));
         let result = self.run(job);
+        let context = cell.context as usize;
+        let result = match result {
+            // In an alternative of a resolvable over the same parameters, it
+            // is resolved at the same values (`SPEC.md` 6.8).
+            Ok(shaped) if matches!(shaped.shape, Shape::Resolvable(_)) => {
+                self.settle_resolvable(shaped, context, span)
+            }
+            // An operation met a resolvable: the value here is a resolvable
+            // over its parameters, the operation done in each alternative.
+            Err(Fail::Lift(resolvable)) => match &cell.location {
+                Some(location) if context < self.contexts.len() => Ok(self.resolvable_shape(
+                    resolvable.header.clone(),
+                    location.clone(),
+                    context,
+                    span,
+                )),
+                _ => Err(self.fail(
+                    span,
+                    format!(
+                        "a resolvable (`{} -> ...`) is used where its value has no place, so it cannot be resolved; give it a key of its own",
+                        resolvable.header.describe()
+                    ),
+                )),
+            },
+            result => result,
+        };
         self.stack.pop();
         let stored = match result {
             Ok(shaped) => Ok(shaped),
+            Err(Fail::Lift(_)) => unreachable!("a lift ends at the cell"),
             Err(Fail::Missing(span, message)) => {
                 let mut diagnostic = self.missing_diagnostic(span, message);
                 diagnostic.context = cell.location.as_ref().map(Location::describe);
@@ -3977,6 +4660,14 @@ impl Evaluator<'_> {
                 span,
                 closed,
             } => self.run_merge(left, right, chain, here, context, span, closed),
+            Job::Alternative {
+                home,
+                context,
+                names,
+                values,
+                span,
+            } => self.alternative(&home, context, &names, &values, span),
+            Job::FullRoot(id) => self.full_root(id),
         }
     }
 
@@ -4031,6 +4722,8 @@ impl Evaluator<'_> {
             Err(Fail::Missing(..)) => return Ok(new),
             Err(fail) => return Err(fail),
         };
+        let old = self.usable(old)?;
+        let new = self.usable(new)?;
         // Over a key sealed with `!`, only a merge of keyed values of one
         // type keeps the key's value (`SPEC.md` 5.4).
         if let Some(seal) = closed
@@ -4159,6 +4852,21 @@ impl Evaluator<'_> {
         let span = ir.exprs[expr].span;
         match &ir.exprs[expr].kind {
             ExprKind::Ref(kind) => self.reference(kind, env, span),
+            ExprKind::Resolvable(resolvable) => {
+                let (header, body) = &**resolvable;
+                // In an alternative, the body is evaluated with the values
+                // it gives the parameters.
+                if self.in_alternative(header, env) {
+                    return self.eval(*body, env);
+                }
+                let Some(here) = env.here.clone() else {
+                    return Err(self.fail(
+                        span,
+                        "a resolvable needs a place of its own to be resolved: an entry's value, a list element, a template",
+                    ));
+                };
+                Ok(self.resolvable_shape(header.clone(), here, env.context, span))
+            }
             ExprKind::Block(block) => {
                 let start = if env.merge {
                     self.merge_start(*block, env, span)?
@@ -4196,6 +4904,34 @@ impl Evaluator<'_> {
             {
                 self.in_context(*base, selectors, env, span)
             }
+            // In a context of an alternative, `&root.key` reads the key
+            // where it is, not the whole root.
+            ExprKind::Path(base, selectors)
+                if matches!(ir.exprs[*base].kind, ExprKind::Ref(RefKind::Root))
+                    && self.contexts[env.context].partial.is_some()
+                    && matches!(
+                        selectors.first().map(|s| &s.kind),
+                        Some(SelectorKind::Field(_))
+                    ) =>
+            {
+                let Some(SelectorKind::Field(name)) = selectors.first().map(|s| &s.kind) else {
+                    unreachable!()
+                };
+                let location = self.contexts[env.context]
+                    .root
+                    .child(Step::Key(Key::Str(name.clone())));
+                let mut value = self.value_at(&location, selectors[0].span)?;
+                let site = has_id(selectors).then(|| match &env.here {
+                    Some(here) => (Some(here.clone()), false),
+                    None => (env.chain.as_ref().and_then(|c| c.location.clone()), true),
+                });
+                for selector in &selectors[1..] {
+                    let site = site.as_ref().map(|(place, inside)| (place, *inside));
+                    let cell = self.select_at(&value, selector, site)?;
+                    value = self.force(&cell, selector.span)?;
+                }
+                Ok(value)
+            }
             ExprKind::Path(base, selectors) => {
                 let mut value = self.eval(*base, &Self::detached(env))?;
                 // An id in the path resolves where it is written, as an id
@@ -4213,6 +4949,7 @@ impl Evaluator<'_> {
             }
             ExprKind::Neg(operand) => {
                 let value = self.eval(*operand, &Self::detached(env))?;
+                let value = self.usable(value)?;
                 match &value.shape {
                     Shape::Int(i) => match i.checked_neg() {
                         Some(n) => Self::shaped(Shape::Int(n), span),
@@ -4227,6 +4964,7 @@ impl Evaluator<'_> {
             }
             ExprKind::Not(operand) => {
                 let value = self.eval(*operand, &Self::detached(env))?;
+                let value = self.usable(value)?;
                 match &value.shape {
                     Shape::Bool(b) => Self::shaped(Shape::Bool(!b), span),
                     other => {
@@ -4239,6 +4977,7 @@ impl Evaluator<'_> {
             // flag is added (`SPEC.md` 6.1.2).
             ExprKind::Scope(operand) => {
                 let value = self.eval(*operand, env)?;
+                let value = self.usable(value)?;
                 match &value.shape {
                     Shape::Keyed(keyed) if keyed.scope => Ok(value),
                     Shape::Keyed(keyed) => {
@@ -4266,6 +5005,7 @@ impl Evaluator<'_> {
                         ..env.clone()
                     },
                 )?;
+                let value = self.usable(value)?;
                 let Shape::Keyed(keyed) = &value.shape else {
                     let kind = value.shape.kind_name();
                     return Err(self.fail(
@@ -4284,7 +5024,9 @@ impl Evaluator<'_> {
                 let detached = Self::detached(env);
                 let mut values = Vec::with_capacity(args.len());
                 for &arg in args {
-                    values.push(self.eval(arg, &detached)?);
+                    let value = self.eval(arg, &detached)?;
+                    let value = self.usable(value)?;
+                    values.push(value);
                 }
                 self.macro_call(*kind, &values, span)
             }
@@ -4410,6 +5152,19 @@ impl Evaluator<'_> {
                 Ok(value)
             }
             RefKind::Constant(name) => self.constant(name, span),
+            RefKind::Param(name) => {
+                match assigned(&self.contexts[env.context].assignments, name) {
+                    Some(ParamValue::Int(i)) => Self::shaped(Shape::Int(*i), span),
+                    Some(ParamValue::Str(s)) => Self::shaped(Shape::Str(s.clone()), span),
+                    Some(ParamValue::Bool(b)) => Self::shaped(Shape::Bool(*b), span),
+                    None => Err(self.fail(
+                        span,
+                        format!(
+                            "&{name}: this alternative gives no parameter `{name}`; the last header of the resolvable decides its parameters"
+                        ),
+                    )),
+                }
+            }
             RefKind::ValueBind(id) => {
                 let mut link = env.vbinds.as_ref();
                 while let Some(l) = link {
@@ -4499,8 +5254,36 @@ impl Evaluator<'_> {
         let Some(base) = location.base.upgrade() else {
             return Err(self.fail(span, "internal error: a location outlived its value"));
         };
-        let mut value = self.force(&base, span)?;
-        for step in location.step_refs() {
+        let steps = location.step_refs();
+        // A context of an alternative holds only the keys it evaluates
+        // again, and reads the others where it comes from.
+        let partial = (location.anchor == Anchor::Root)
+            .then(|| self.contexts.get(base.context as usize))
+            .flatten()
+            .filter(|state| Rc::ptr_eq(&state.root_cell, &base))
+            .and_then(|state| state.partial.as_ref());
+        let (mut value, steps) = match (partial, steps.first()) {
+            (Some(partial), Some(Step::Key(Key::Str(key)))) => match partial.keys.get(&**key) {
+                Some(Some(slot)) => {
+                    let cell = slot.value.clone();
+                    (self.force(&cell, span)?, &steps[1..])
+                }
+                Some(None) => {
+                    return Err(Fail::Missing(
+                        span,
+                        format!("there is no value at `{}`", location.describe()),
+                    ));
+                }
+                None => {
+                    let parent = partial.parent;
+                    let mapped = self.map_location(location, parent, span)?;
+                    return self.value_at(&mapped, span);
+                }
+            },
+            _ => (self.force(&base, span)?, &steps[..]),
+        };
+        for step in steps {
+            value = self.usable(value)?;
             let cell = match (&value.shape, step) {
                 (Shape::Keyed(keyed), Step::Key(Key::Id(id))) => {
                     self.id_slot(keyed, id, None, span)?.map(|(_, cell)| cell)
@@ -4782,6 +5565,16 @@ impl Evaluator<'_> {
         site: Option<(&Option<Location>, bool)>,
     ) -> Eval<Lazy> {
         let span = selector.span;
+        if let Shape::Resolvable(_) = &value.shape {
+            let value = self.usable(Rc::new(Shaped {
+                shape: match &value.shape {
+                    Shape::Resolvable(resolvable) => Shape::Resolvable(resolvable.clone()),
+                    _ => unreachable!(),
+                },
+                span: value.span,
+            }))?;
+            return self.select_at(&value, selector, site);
+        }
         if let Some(payload) = single_payload(value, selector) {
             let payload = payload.clone();
             let inner = self.force(&payload, span)?;
@@ -4840,6 +5633,8 @@ impl Evaluator<'_> {
             Err(Fail::Missing(..)) => return Ok(None),
             Err(fail) => return Err(fail),
         };
+        // A block over a resolvable patches each alternative (`SPEC.md` 6.8).
+        let below = self.usable(below)?;
         let name = &self.ir.blocks[id].name;
         Ok(match &below.shape {
             Shape::Keyed(keyed) if names_agree(&keyed.name, name) => Some(below),
@@ -4859,6 +5654,10 @@ impl Evaluator<'_> {
     ) -> Eval<Rc<Shaped>> {
         let ir = self.ir;
         let block = &ir.blocks[id];
+        let start = match start {
+            Some(start) => Some(self.usable(start)?),
+            None => None,
+        };
         let is_patch = start.is_some();
         let mut keyed = match &start {
             None => KeyedShape::default(),
@@ -4919,6 +5718,7 @@ impl Evaluator<'_> {
             };
             let spread_span = ir.exprs[spread].span;
             let source = self.eval(spread, &spread_env)?;
+            let source = self.usable(source)?;
             let Shape::Keyed(source) = &source.shape else {
                 let kind = source.shape.kind_name();
                 return Err(self.fail(
@@ -4948,8 +5748,41 @@ impl Evaluator<'_> {
             context: env.context,
             closed: env.closed,
         };
+        let mut conditional = Vec::new();
         for entry in &block.entries {
-            self.entry(entry, &mut keyed, &scope);
+            match &entry.condition {
+                None => self.entry(entry, &mut keyed, &scope),
+                Some(condition) => conditional.push((entry, condition)),
+            }
+        }
+        // Entries on parameters apply after the others, in the alternatives
+        // where they hold, by specificity (`SPEC.md` 6.8).
+        if !conditional.is_empty() {
+            let mut holding = Vec::new();
+            let none = Variants::new();
+            for (entry, condition) in conditional {
+                let Some(resolved) = condition.resolve(&none) else {
+                    continue;
+                };
+                let assignments = self.contexts[env.context].assignments.clone();
+                let lookup = |name: &str| assigned(&assignments, name).cloned();
+                let mut error = None;
+                let holds =
+                    resolved.holds_with(&Context::base(), &lookup, self.constants, &mut error);
+                if let Some((span, message)) = error {
+                    let span = if span.is_detached() { entry.span } else { span };
+                    if self.cond_errors.insert((span, message.clone())) {
+                        self.report(Diagnostic::error(span, message));
+                    }
+                }
+                if holds {
+                    holding.push((resolved.specificity(&none), entry));
+                }
+            }
+            holding.sort_by_key(|(specificity, _)| *specificity);
+            for (_, entry) in holding {
+                self.entry(entry, &mut keyed, &scope);
+            }
         }
         if block.defaults {
             keyed.defaults = true;
@@ -5328,8 +6161,8 @@ impl Evaluator<'_> {
             State::Literal(expr) => Some(self.ir.exprs[*expr].span),
             State::Pending(job) => match &**job {
                 Job::Expr { expr, .. } | Job::Literal(expr) => Some(self.ir.exprs[*expr].span),
-                Job::Path { .. } | Job::Key(_) => None,
-                Job::Merge { span, .. } => Some(*span),
+                Job::Path { .. } | Job::Key(_) | Job::FullRoot(_) => None,
+                Job::Merge { span, .. } | Job::Alternative { span, .. } => Some(*span),
             },
             _ => None,
         }
@@ -5352,6 +6185,10 @@ impl Evaluator<'_> {
         closed: Option<Span>,
     ) -> Eval<Rc<Shaped>> {
         let (selector, rest) = path.split_first().expect("a path entry has a path");
+        if let Shape::Resolvable(_) = &value.shape {
+            let value = self.usable(value.clone())?;
+            return self.apply_path(&value, at, path, recipe, chain, here, context, closed);
+        }
         // A key goes into a named tuple of one element, and the result stays
         // in it, as through a `?` step.
         if let Some(payload) = single_payload(value, selector) {
@@ -5466,7 +6303,8 @@ impl Evaluator<'_> {
             at: &child_at,
             optional: selector.optional,
         };
-        let new_child = self.descend(
+        let child_here = here.clone();
+        let new_child = match self.descend(
             &child,
             into,
             rest,
@@ -5475,7 +6313,17 @@ impl Evaluator<'_> {
             here,
             context,
             child_closed,
-        )?;
+        ) {
+            // The path goes into a resolvable: it is applied in each of its
+            // alternatives, which are found at the child's place.
+            Err(Fail::Lift(resolvable)) if child_here.is_some() => self.resolvable_shape(
+                resolvable.header.clone(),
+                child_here.expect("checked"),
+                context,
+                recipe.span,
+            ),
+            result => result?,
+        };
         Ok(self.with_child(value, selector, Cell::done(new_child)))
     }
 
@@ -5775,6 +6623,7 @@ impl Evaluator<'_> {
             BinOp::Merge | BinOp::MergeShallow => {
                 let deep = op == BinOp::Merge;
                 let left = self.eval(lhs, env)?;
+                let left = self.usable(left)?;
                 if let ExprKind::Block(block) = ir.exprs[rhs].kind {
                     let rhs_span = ir.exprs[rhs].span;
                     return self.block(block, Some(left), deep, env, rhs_span);
@@ -5799,6 +6648,7 @@ impl Evaluator<'_> {
                         ..env.clone()
                     },
                 )?;
+                let right = self.usable(right)?;
                 self.merge(&left, &right, deep, env, span)
             }
             BinOp::Union => {
@@ -5813,13 +6663,17 @@ impl Evaluator<'_> {
                     ),
                     fail => fail,
                 })?;
+                let left = self.usable(left)?;
                 let right = self.eval(rhs, &detached)?;
+                let right = self.usable(right)?;
                 self.arithmetic(op, &left, &right, span)
             }
             _ => {
                 let detached = Self::detached(env);
                 let left = self.eval(lhs, &detached)?;
+                let left = self.usable(left)?;
                 let right = self.eval(rhs, &detached)?;
+                let right = self.usable(right)?;
                 self.arithmetic(op, &left, &right, span)
             }
         }
@@ -5953,6 +6807,31 @@ impl Evaluator<'_> {
     /// A built-in macro (`SPEC.md` 6.7).
     fn macro_call(&mut self, kind: MacroKind, args: &[Rc<Shaped>], span: Span) -> Eval<Rc<Shaped>> {
         let name = kind.name();
+        if let MacroKind::Compare(comparison) = kind {
+            let scalar = |shape: &Shape| {
+                Some(match shape {
+                    Shape::Int(i) => crate::cond::Scalar::Int(*i),
+                    Shape::Float(f) => crate::cond::Scalar::Float(*f),
+                    Shape::Str(s) => crate::cond::Scalar::Str(s.clone()),
+                    Shape::Char(c) => crate::cond::Scalar::Char(*c),
+                    Shape::Bool(b) => crate::cond::Scalar::Bool(*b),
+                    _ => return None,
+                })
+            };
+            let (Some(a), Some(b)) = (scalar(&args[0].shape), scalar(&args[1].shape)) else {
+                let (a, b) = (args[0].shape.kind_name(), args[1].shape.kind_name());
+                return Err(self.fail(
+                    span,
+                    format!(
+                        "{name}: compares numbers, strings, chars and booleans, not {a} with {b}"
+                    ),
+                ));
+            };
+            return match crate::cond::compare_scalars(&a, &b) {
+                Ok(ordering) => Self::shaped(Shape::Bool(comparison.holds(ordering)), span),
+                Err(message) => Err(self.fail(span, format!("{name}: {message}"))),
+            };
+        }
         for arg in args {
             if !matches!(arg.shape, Shape::Int(_) | Shape::Float(_)) {
                 let found = arg.shape.kind_name();
@@ -6320,6 +7199,13 @@ impl Evaluator<'_> {
             Shape::Named(name, cells) => {
                 ValueKind::NamedTuple(name.clone(), self.all_full_values(cells, span, visiting)?)
             }
+            Shape::Resolvable(resolvable) => {
+                let values = self.all_full_values(&resolvable.alternatives, span, visiting)?;
+                ValueKind::Resolvable(Box::new(Resolvable::from_alternatives(
+                    resolvable_params(&resolvable.header),
+                    values,
+                )))
+            }
             Shape::Keyed(keyed) => {
                 let cells: Vec<Lazy> = keyed.slots.values().map(|s| s.value.clone()).collect();
                 let values = self.all_full_values(&cells, span, visiting)?;
@@ -6366,7 +7252,7 @@ impl Evaluator<'_> {
                 self.report(diagnostic);
                 Fail::Poison
             }
-            Fail::Poison => Fail::Poison,
+            fail => fail,
         })
     }
 

@@ -34,9 +34,11 @@ RFC 2119 sense.
 **Non-goals**
 
 - A programming language. CROL has no functions of your own, no
-  conditionals, comparisons, loops, imports or I/O. Every expression is
+  conditional expressions, loops, imports or I/O. Every expression is
   pure arithmetic, boolean negation and structural combination, with
-  built-in macros for numbers (section 6.7).
+  built-in macros for numbers and comparisons (section 6.7). What depends on
+  a condition is an entry, under a variant or a resolvable's parameters
+  (sections 8, 6.8), never a value computed from data.
 - A schema language. The format has no types. Types, defaults,
   required fields and the meaning of ids come from the Rust program
   (section 10), and for tools from a schema generated from it (10.9).
@@ -1151,7 +1153,7 @@ is about operations, and holds from where it is written.
 | `&top`     | the root entry the keyed value this entry is in belongs to: `web` anywhere inside `web` | late   |
 | `&root`    | the root                                                                                | late   |
 | `&default` | the Rust default of the current target (section 6.1.3)                                  | fixed  |
-| `&name`    | a _bind_ or _template_ (sections 6.1.1, 6.1.2)                                          | late   |
+| `&name`    | a _bind_ or _template_ (sections 6.1.1, 6.1.2), or a resolvable's parameter (6.8)     | late   |
 | `$name`    | a _constant_ the program gives (section 6.1.4)                                          | fixed  |
 
 Any reference takes selectors: `&[0]`, `&.limits.cpu`, `&self.port`,
@@ -1413,6 +1415,7 @@ more_cols := { a: [], b: [] },
     | `Box<T>`, `Rc<T>`, `Arc<T>`, `Cow<T>`                                              | what `T` is                                                      |
     | `crol::Id`, `crol::Value`                                                          | `Id([])`, `Any`                                                  |
     | `crol::IdOr<T>`                                                                    | `IdOr([], T)`: an id fits, and anything else is checked as `T`   |
+    | `crol::Resolvable<K, T>`                                                           | `Resolvable(K, T)`: a resolvable, each alternative checked as `T` |
     | `Item`, `app::Item`, `Pair<u32, String>`                                           | `Named(...)`: a schema type, its instantiation for a generic one |
 
     The names that give the same schema type are the same type to tools:
@@ -1661,7 +1664,9 @@ an element: `["a", "a"] | ["a"]` is `["a", "a"]`. Equality is that of
 - Any other combination is an error naming both kinds.
 
 `!x` inverts a boolean, and is an error on anything else. It is not a
-comparison or a condition: nothing in the language branches on the result.
+condition: nothing in an expression branches on the result. Comparisons are
+macros (section 6.7), and a condition can compare only a resolvable's
+parameters (section 6.8), never evaluated data.
 
 ### 6.4 Merge `a ~ b`, `a ~^ b`
 
@@ -1736,8 +1741,8 @@ values) are an error; write `"..."` around an id's text if needed.
 
 ### 6.7 Macros
 
-A macro is written `name!(arguments)`. There are eight, seven of them on
-numbers, and a file cannot define more:
+A macro is written `name!(arguments)`. There are fourteen: seven on
+numbers, six comparisons and `seal!`. A file cannot define more:
 
 | Macro                                                  | Result                                                             |
 | ------------------------------------------------------ | ------------------------------------------------------------------ |
@@ -1749,6 +1754,8 @@ numbers, and a file cannot define more:
 | `min!(a, b, ...)`                                      | the smallest of two or more numbers                                |
 | `max!(a, b, ...)`                                      | the largest of two or more numbers                                 |
 | `abs!(x)`                                              | `x` without its sign                                               |
+| `eq!(a, b)`, `ne!(a, b)`                               | whether `a` and `b` are equal, or not                              |
+| `lt!(a, b)`, `le!(a, b)`, `gt!(a, b)`, `ge!(a, b)`     | whether `a` is below, at most, above or at least `b`               |
 | `seal!(value)`                                         | `value`, a keyed value, with everything in it sealed (section 5.4) |
 
 Without a `step`, `round!`, `floor!` and `ceil!` return an integer, and are
@@ -1777,6 +1784,150 @@ results are exact, or IEEE 754 operations, so they are the same on every
 platform (section 7.6); for that reason there are no macros for powers,
 logarithms or trigonometry. `seal!`'s argument is evaluated where the macro
 is, as the entry's value, so that it can refer to its place.
+
+The comparisons give a boolean: `is_heavy: ge!(&level, 1)`. Integers compare
+with integers and floats with floats, and an integer with a float as floats,
+as arithmetic counts them (section 6.3); strings and chars compare by code
+point, and booleans with booleans, `false` below `true`. Any other pair is an
+error naming both kinds, so `eq!(1, "1")` is an error rather than `false`.
+Every comparison is a macro, so that `<` always starts a variant selector
+(section 9); a condition compares a resolvable's parameters with operators
+instead (section 6.8), as a condition is not an expression.
+
+### 6.8 Resolvables
+
+Some values need more context before they have a final value, such as a
+unit's stats at each upgrade level. A variant cannot say this, as every unit
+has a level of its own at the same time. A **resolvable** is a value written
+once for every combination of a few bounded **parameters**:
+
+```rust
++artillery: \level in 0..3, elite -> Unit {
+    name: "Artillery",
+    hit_points: 120 + &level * 30,
+    speed: 1.0,
+    is_heavy: ge!(&level, 1),
+    name<(level >= 1)>: "Hvy Artillery",
+    speed<elite & (level == 2)>: & * 1.1,
+    name<(level >= 1) & civ_x>: "X Hvy Artillery",
+},
+```
+
+Every alternative is evaluated with the data; the program picks one, as a
+`crol::Resolvable` (section 10.15):
+`defs.units["artillery"].resolve((1, true))`.
+
+**The header.** `\` starts a resolvable and `->` ends its header; the body
+after it is any expression, evaluated once for each alternative, and like
+`??` it binds more loosely than any operator. The parameters are separated by
+commas, each **bounded** by alternatives joined with `|`, as in a Rust
+pattern:
+
+- integers: values and ranges, `level in 0..3`, `level in 0..=2`,
+  `level in 0..10 | 20`, `x in -2..2`;
+- strings: values, `kind in "a" | "b"`;
+- a boolean: `elite` on its own, which is `false` and `true`; `elite in true`
+  narrows it to one value.
+
+A parameter's values are of one kind. Overlapping alternatives (`0..10 | 5`,
+`"a" | "a"`), an empty range (`3..3`), alternatives of different kinds
+(`0..2 | "a"`), floats and chars are errors. `in` is a keyword only in a
+header. The **domain** is every combination of the parameters' values, the
+first parameter varying slowest, each in the order written and each range
+ascending: `\level in 0..2, elite` is `(0, false)`, `(0, true)`, `(1, false)`,
+`(1, true)`. It is the order of `iter()` and of what a writer writes (section
+10.8). A resolvable has at most 4096 alternatives, and a range at most as
+many values (section 7.7).
+
+A parameter named like a variant, a bind, a template or another parameter of
+the header or of a resolvable around it is an error; `self`, `parent`,
+`super`, `top`, `root` and `default` cannot be parameter names.
+
+A resolvable is allowed wherever a value is: a root entry, a field, a list
+element, a template, the operand of a reference, in both modes. Its body is
+at the resolvable's location (section 6.1), so a block there keeps a fixed
+location and lifts its variant entries.
+
+**Reading a parameter.** In expressions a parameter is a reference, in the
+namespace of binds: `&level`. Like a bind it is visible in the body and in
+every block nested in it, and nowhere else. Its value is the current
+alternative's. `$` stays for constants (section 6.1.4).
+
+**Conditions on parameters.** Inside `<...>`, a parameter is named bare, as a
+variant is, and a boolean parameter is a condition on its own: `<elite>`,
+`<elite & !civ_x>`. A **comparison** is a parenthesised atom of a condition,
+equality included: `<(level == 2)>`, `<(level >= 1) & civ_x>`,
+`<(kind != "a") | elite>`. The parentheses keep `>` from closing the
+selector; `(a | b)` without a comparison operator stays a group. The
+operators are `==`, `!=`, `<`, `<=`, `>` and `>=`, and they do not chain. The
+operands are parameters, literals and constants, with `+`, `-`, `*`, `/`, `%`
+and parentheses: `(level + 1 >= $max_level)`. They compare as the comparison
+macros do (section 6.7). There are no data references in them (`&root.x`, a
+bind, a template), since which entries apply must not depend on evaluated
+data.
+
+- **Specificity.** A parameter on its own and a comparison each count 1, like
+  a variant with no parent; `&` adds up, and `|` and `^` take the lower
+  (section 8.3). Of equal specificity, source order decides, as for variants.
+- **Variants** and parameters mix freely: an entry applies where the context
+  and the alternative both make its condition hold.
+- **Where.** A condition on parameters is lifted out of a block whose
+  location is fixed, as a variant entry is, and ordered with the key's other
+  conditional operations by specificity (section 8.3). In a block whose
+  location is not fixed, as in a template, a list element or a value-mode
+  document, a condition on parameters alone is allowed, and its entry stays
+  in the block: it applies after the block's other entries, in the
+  alternatives where it holds, by specificity. A condition there that names
+  a variant is the error it always was (section 8.2).
+- Outside the body of a resolvable that has the parameter, such as a patch in
+  a later layer, a parameter is compared, `<(elite == true)>`: a bare name
+  there is a variant.
+
+A comparison whose operands cannot be compared (`(level == "a")`, with
+`level` an integer) is an error where it is evaluated, and the entry does not
+apply.
+
+**Layers and patches.** A resolvable's value at its target in a context is the
+resolvable whose **last header** in the chain of that target decides the
+alternatives; each alternative is that target's chain applied in the
+alternative.
+
+- A patch without a header (`artillery: & ~ { ... }`, `artillery.armour: 3`,
+  `artillery.name<(level == 1)>: "..."`) keeps the resolvable's parameters,
+  and applies in every alternative its condition holds in.
+- A later layer may change the header in any way: widen, narrow, add, remove
+  or rename parameters, `artillery: \level in 0..4 -> & ~ { ... }`. `&` in
+  its body is the value below in that alternative, and an alternative the
+  earlier header did not have gets the earlier chain evaluated with that
+  parameter value: in `level == 3`, the first header's body is evaluated with
+  `&level` 3.
+- Under the last header, an entry whose condition names a parameter the
+  alternative does not have does not apply; tools warn of an entry that can
+  no longer apply anywhere (section 12.5). A `&level` whose parameter is gone
+  is an error, where it is evaluated.
+- A plain value written over a resolvable replaces it, header and all; a
+  resolvable written over a plain value makes it one, `&` being the plain
+  value in every alternative: `u: \n in 0..3 -> & + &n`.
+
+**Using a resolvable.** An operation that needs a resolvable's value, not
+just the resolvable, is done in each of its alternatives: `&root.artillery +
+1`, `&root.artillery.name`, `{ ..&unit_template }` or a merge over it. The
+value at the nearest location around the operation is then a resolvable over
+the same parameters, each alternative evaluated at that location in the
+alternative. So `+label: &root.artillery.name` makes `label` a resolvable
+over `level` and `elite`. Where the operation has no location of its own,
+as in a value bind inside a block, it is an error. Inside an alternative, a
+resolvable whose parameters that alternative gives is resolved at the same
+values, wherever it comes from: in `+sum: \l in 0..2 -> &root.a + &l`, with
+`a` a resolvable over `l`, each alternative reads `a` at its own `l`. A
+resolvable over other parameters stays one, nested in the alternative.
+
+**Evaluation.** An alternative is evaluated as a context is (section 8): its
+cells are its own, references in it are late as ever, and they see the
+alternative. Every alternative of every resolvable is part of the evaluated
+data, its fingerprint (appendix B) and what is checked against a schema.
+Identical alternatives are kept once. A compiled layer keeps headers and
+conditions as written (section 7.8).
 
 ## 7. Layers and evaluation
 
@@ -2013,6 +2164,8 @@ reading and evaluation have fixed limits, each an error when exceeded:
   holds another copy, without end. It is reported as a cycle; removing
   the entry stops it (`x: { ..&root, -x }` is fine);
 - 2 000 000 values computed in one evaluation;
+- a resolvable of more than 4096 alternatives, or a range in its header of
+  more than 4096 values (section 6.8);
 - one entry standing for more than 256 conditional operations: `+`
   lists multiply through nesting, so `<a + b> { <c + d> { x: 1 } }` is
   four, and nine such levels are 512.
@@ -2230,8 +2383,11 @@ every context where the condition holds.
 | `<a \| b>`        | either holds      |
 | `<a ^ b>`         | exactly one holds |
 | `<(a \| b) & !c>` | parentheses group |
+| `<(level >= 1)>`  | the comparison holds in the alternative (section 6.8) |
 
-Precedence, tightest first: `!`, `&`, `^`, `|`, as in Rust.
+Precedence, tightest first: `!`, `&`, `^`, `|`, as in Rust. A name is a
+variant, or in the body of a resolvable that has it, a boolean parameter;
+a parenthesised comparison compares a resolvable's parameters (section 6.8).
 
 `<a + b>` is not a condition but a list: the entries are written once
 for each condition, as if under `<a>` and again under `<b>`. It is only
@@ -2293,9 +2449,11 @@ no variant is active, and not where `b` is.
 | `!a`              | 0                                       |
 | `a & b`           | specificity of `a` + specificity of `b` |
 | `a \| b`, `a ^ b` | the lower of the two                    |
+| a parameter, `(level == 1)` | 1 (section 6.8)               |
 
 With `prod_eu` under `prod`: `prod` is 1, `prod_eu` is 2, `prod & cache`
-is 2, `prod_eu & cache` is 3, `prod & !cache` is 1.
+is 2, `prod_eu & cache` is 3, `prod & !cache` is 1, `prod & (level >= 1)` is
+2.
 
 Within one layer, a key may have at most one definition per condition
 (conditions compared after normalising order and parentheses);
@@ -2361,7 +2519,7 @@ In a reference, a variant selector does not test a condition but
 - `&root.db<!cache>` makes `cache` (and its descendants) inactive.
 - `&root.db<dev & !cache>` makes both changes.
 
-Only names, `!` and `&` are allowed there; `|`, `^`, `+` and
+Only names, `!` and `&` are allowed there; `|`, `^`, `+`, comparisons and
 parentheses are errors, since they do not name one context. A variant
 selector may follow any late reference (`&root.db<dev>`, `&self<dev>`,
 a bind); on `&` (early), and on `&default` and a constant (fixed), it is an
@@ -2415,7 +2573,12 @@ variant      ::= "<" condition ( "+" condition )* ">"
 condition    ::= cond_xor ( "|" cond_xor )*
 cond_xor     ::= cond_and ( "^" cond_and )*
 cond_and     ::= cond_not ( "&" cond_not )*
-cond_not     ::= "!" cond_not | identifier | "(" condition ")"
+cond_not     ::= "!" cond_not | identifier | "(" condition ")" | comparison
+comparison   ::= "(" operand compare_op operand ")"          (* section 6.8 *)
+compare_op   ::= "==" | "!=" | "<" | "<=" | ">" | ">="       (* adjacent characters *)
+operand      ::= op_product ( ( "+" | "-" ) op_product )*
+op_product   ::= op_unary ( ( "*" | "/" | "%" ) op_unary )*
+op_unary     ::= "-" op_unary | identifier | literal | constant | "(" operand ")"
 tuple_index  ::= decimal digits, no underscore or sign
 
 expr         ::= merge ( "??" merge )*
@@ -2428,6 +2591,7 @@ primary      ::= literal
                | id
                | reference
                | constant                          (* $name, section 6.1.4 *)
+               | resolvable                        (* section 6.8 *)
                | block                             (* Service { ... }, { ... } *)
                | list
                | tuple
@@ -2435,6 +2599,9 @@ primary      ::= literal
                | identifier "!" "(" exprs ")"      (* round!(x), section 6.7 *)
                | identifier                        (* None, Red *)
                | "(" expr ")"
+resolvable   ::= "\" param ( "," param )* ","? "->" expr
+param        ::= identifier ( "in" param_alt ( "|" param_alt )* )?
+param_alt    ::= "-"? integer ( ".." "="? "-"? integer )? | string | "true" | "false"
 reference    ::= "&" ( identifier | "self" | "top" | "root" | "default" | parents )?
 constant     ::= "$" identifier                  (* the name directly after "$" *)
 parents      ::= up ( "." "&" up )*
@@ -2455,9 +2622,16 @@ Notes:
   other identifier is a unit name. `"(" expr ")"` is grouping; with a
   comma it is a tuple.
 - `variant` in a selector: after a target or a postfix expression, `<`
-  can only start a variant, since CROL has no comparisons. Inside
-  `<...>`, `&`, `|`, `^`, `!` and `+` are condition operators, never
-  references or arithmetic.
+  can only start a variant, since comparisons in expressions are macros
+  (section 6.7). Inside `<...>`, `&`, `|`, `^`, `!` and `+` are condition
+  operators, never references or arithmetic, except inside a comparison's
+  parentheses, where `+`, `-`, `*`, `/` and `%` are arithmetic.
+- A `(` in a condition starts a `comparison` when a `<`, `>` or `=` is
+  inside it at its own level, and a group otherwise.
+- `->` is one token. In a `resolvable`, the header's commas separate
+  parameters, never entries, and the `expr` after `->` is as long as it can
+  be: `\l in 0..2 -> &l + 1` is the resolvable of `&l + 1`.
+- `in` is a keyword only in a `param`.
 - In a reference, a `variant` may only use names, `!` and `&`
   (section 8.4).
 - In `entry`, `"-" target` is removal, and `"-" "?" target` removal if
@@ -3146,7 +3320,14 @@ written as an id, `@web`, `@settings.filter` or `@::web`, as a map key too:
 `{@web: 1}`. A `crol::IdOr` is written as what it holds, the id or the
 value with nothing around it, also with type names on; other formats see
 the plain form (section 10.5), `"@web"` or the value as `T` writes it, and
-read `IdOr::Value("@web")` back as the id. The output has no operators;
+read `IdOr::Value("@web")` back as the id. A `crol::Resolvable` is written as
+its header and its first alternative, with each other alternative's
+differences as entries under the condition that holds there only: a keyed
+value as fields of the first, `\level in 0..2 -> { hp: 10, ^hp<(level ==
+1)>: 11 }`, and anything else as a field of a block that each alternative
+sets, `\level in 0..2 -> { v: 10, ^v<(level == 1)>: 11 }.v` (section 6.8).
+Other formats see a map from each key to its value, a tuple key as a list.
+The output has no operators other than those;
 it is plain data that reads back to the same value, where its id keys name entries of the document it is
 read in (section 3.1).
 
@@ -3439,6 +3620,7 @@ its default, unless `explicit_defaults` says otherwise (section 10.3).
 | `Bytes`                                    | `serde_bytes` and the like                                                                                                                                                                                              |
 | `Id(["path", ...])`                        | `crol::Id`, with the types what it names may have (`Id([])`: any)                                                                                                                                                       |
 | `IdOr(["path", ...], ty)`                  | `crol::IdOr<T>`: an id, checked as `Id([...])` is, or a value written in place, checked as `ty` is. What walks data by type sees through it for a value that is no id: type names, defaults, scopes, constraints, paths |
+| `Resolvable(key, ty)`                      | `crol::Resolvable<K, T>`: a resolvable (section 6.8), its parameters' values checked as `key` is (a tuple of a type for each parameter, where there are several), and each alternative as `ty` is. What walks data by type sees through it to each alternative |
 | `Option(ty)`                               | `Option<T>`                                                                                                                                                                                                             |
 | `List(ty)`, `Set(ty)`                      | `Vec`, `VecDeque`, slices; `HashSet`, `BTreeSet` (elements unique)                                                                                                                                                      |
 | `Array(ty, n)`                             | `[T; n]` (a tuple of `n` in serde)                                                                                                                                                                                      |
@@ -3472,8 +3654,9 @@ of existing files as it was does not change `format`: `explicit_defaults`
 is such a field. A file that does not use it is the same as before, and
 a tool that does not know it rejects the files that do, as an unknown
 field, instead of checking them by other rules. A type expression added
-so is such an addition too: `IdOr(...)` did not change `format`, and a
-tool that does not know it rejects the files that use it, as a whole.
+so is such an addition too: `IdOr(...)` and `Resolvable(...)` did not change
+`format`, and a tool that does not know them rejects the files that use them,
+as a whole.
 
 ### 10.11 Views and queries
 
@@ -3779,6 +3962,46 @@ transactions work and `save` is an error. `db.save_as(source)` writes a new
 document, an error if it exists, which becomes the active layer's. The next run
 has to load it.
 
+### 10.15 Resolvables
+
+`crol::Resolvable<K, T>` holds a resolvable (section 6.8): a `T` for every
+alternative of its parameters.
+
+```rust
+#[derive(Deserialize, crol::Schema)]
+pub struct Defs { units: HashMap<String, crol::Resolvable<(u32, bool), Unit>> }
+
+let unit: &Unit = defs.units["artillery"].resolve((1, true)).unwrap();
+```
+
+- **`K`** is the parameter's type, or a tuple of them in header order where
+  there are several: an integer type, `bool`, `String`, or an enum of unit
+  variants that deserializes from the names a header writes. Each value of
+  the domain is deserialized as `K` once.
+- **Reading.** `resolve(key)` is the alternative's value, and `None` outside
+  the domain; `get(&key)` borrows the key. `iter()` gives each key and value in
+  domain order, `keys()` the domain, `values()` the distinct values, `params()`
+  the parameters' names and `domain(name)` one parameter's values. Resolving is
+  a lookup: every alternative was evaluated with the data.
+- **Deserializing** checks that every value of the domain fits `K` and that
+  every alternative deserializes as `T`; an error names the alternative,
+  `expected u32, found -1 (..., while deserializing units.artillery (level = 2,
+  elite = true).hit_points)`. Identical alternatives are deserialized and
+  stored once. A plain value where a `Resolvable` is expected is an error,
+  "expected a resolvable (`\params -> value`)". `Resolvable` asks for a newtype
+  struct with a reserved name, `$crol::Resolvable`, which the CROL deserializer
+  and serializer recognize.
+- **Other formats** see a map from each key to its value, a tuple key as a
+  list (section 10.8), and read one back. A `Resolvable` read from one has no
+  parameter names, so the CROL serializer cannot write it, an error that says
+  so.
+- **Made in Rust.** `Resolvable::from_fn(params, f)` makes one of the
+  parameters' names and values, each alternative's value given by `f` of its
+  key; `map(f)` changes the values.
+- **The schema** records `Resolvable(K, T)` (section 10.10), and tools check a
+  header against `K`: as many types as parameters, and every value fitting its
+  type.
+
 ---
 
 ## 11. Command-line tool
@@ -3976,7 +4199,12 @@ For any evaluated path and context, `CrolData::explain` returns the list of
 operations that contributed to it, in order, with span, layer, entry
 kind and the value after each step. This answers "why is this value
 what it is?" in the CLI, and lets the language server show the evaluated
-value and its history on hover. For the language server, the library
+value and its history on hover. A path takes an alternative of a resolvable
+on it (section 6.8), written as the condition that holds there only:
+`crol explain 'artillery<(level == 1) & (elite == true)>.name'` gives the
+operations of that alternative, the conditional ones on its parameters
+among them. Without one, the value of a resolvable is not at a path inside
+it, and the steps show none. For the language server, the library
 API must also provide:
 
 - incremental re-evaluation is not required; re-evaluating everything
@@ -4540,10 +4768,12 @@ comma or line break between entries, a missing comma before `-12` or
 `-[key]` after a remove or a variant block, or between elements,
 unbalanced brackets, a file that is not UTF-8, `...`, a space
 after `&`, `@` or `$`, `1u8`, `1.`, a constant as a key, in an accessor or
-in a condition (6.1.4), a
+in a condition other than a comparison's operand (6.1.4), a
 type name on the outer braces of a data-mode document; an identifier in
 brackets (`[port]`); `.&parent` or `.&super` other than after `&parent`
-or `&super`.
+or `&super`; in a resolvable's header, a missing `->`, a float or char in a
+bound; `=` for `==`, a chained comparison (`(a < b < c)`) or a reference in a
+comparison (6.8).
 
 **Files**: a `.crol` file given as a layer, or in a layer's directory
 other than the project file; a `.crod` file read as a value document (a
@@ -4565,9 +4795,13 @@ a cycle of `extends`, or one that names the folder holding its document
 or puts a subfolder before a document of the folder (7.1); two `use`s giving one name to different types; two definitions of a key under one condition in one layer;
 patches to one key from two documents of a layer that are not in order and
 meet (7.2);
-a variant entry in a block without a fixed location; an unknown variant;
-a condition that can never hold; `|`, `^`, `+` or parentheses in a
-reference's variant selector; a `+` list inside a condition;
+a variant entry in a block without a fixed location, unless its condition
+is on a resolvable's parameters alone (6.8); an unknown variant;
+a condition that can never hold; `|`, `^`, `+`, parentheses or a comparison
+in a reference's variant selector; a `+` list inside a condition; in a
+resolvable's header, no parameter, a parameter twice or named like a bind, a
+variant or a parameter of a resolvable around it, overlapping alternatives, an
+empty range, values of two kinds, more than 4096 alternatives (6.8);
 two documents with one path in a layer; `&name` with no visible bind;
 two visible binds with one name, or a bind named like a template or
 `self`, `parent`, `super`, `top`, `root` or `default`; a template defined twice; a value bind
@@ -4591,7 +4825,10 @@ id keys of a value that name one entry where it ends up, or one that names
 another entry in the end than while its value was put together (3.2);
 `&self`, `&parent`, `&top` or a bind in a block
 without a location; `&parent` above the top level; `&top` at the top level or
-in a value bind's own block; a cycle.
+in a value bind's own block; a cycle; a comparison of values that do not
+compare, in a macro or a condition; `&level` in an alternative without that
+parameter; a resolvable used where its value has no place, or in a value bind
+inside a block (6.8).
 
 **Composer**: `with_variant` with an undeclared variant (when no group
 is open; with one, a variant the data does not declare either is an error
@@ -4606,7 +4843,10 @@ that is not given, or removed with `update_constants().remove` (6.1.4).
 
 **Application** (deserializer and options): an integer key in a struct;
 unknown fields; missing
-fields, of a root struct on the composed root (4.1); a type name that does not match; a value of the wrong kind or
+fields, of a root struct on the composed root (4.1); a type name that does not match; a plain value where a
+`crol::Resolvable` is expected, an alternative's value that does not fit
+its key's type, and one that does not deserialize, named by the alternative
+(10.15); a value of the wrong kind or
 out of range; a plain string where `crol::Id` is required, and an id
 where a `String` is; a string or integer key in a map keyed by `crol::Id`,
 and an id key anywhere else (10.5); with `strict_ids`, an id that names
@@ -4862,6 +5102,28 @@ where it is not obvious.
   have silently changed what existing documents read. `&super` is accepted
   as another spelling of `&parent`, since module paths go up with `super`
   (4.2) and both read naturally.
+- Decided: resolvables (6.8, 10.15), for values that need context only the
+  program has, such as a unit's level, which a variant cannot give since
+  every unit has one of its own. Every alternative is evaluated with the data
+  and resolving is a lookup, so only bounded parameter types are allowed:
+  integers, strings and booleans, with the domain in the header as
+  `|`-joined values and ranges, as a Rust pattern writes them; several
+  parameters are allowed. A parameter is read as `&param`, in the namespace of
+  binds, as `$` stays for constants. The earlier non-goal of no comparisons
+  is revised: `<...>` stays the variant selector, and comparisons are
+  contained so that they never conflict with it. In conditions they are
+  parenthesised atoms whose operands are parameters, literals and constants,
+  never data, so that which entries apply never depends on evaluated values;
+  each counts 1 for specificity. In expressions every comparison is a macro,
+  `eq!`, `ne!`, `lt!`, `le!`, `gt!` and `ge!`, so that `<` never clashes with
+  a selector. Rust resolves with a positional tuple in header order. Later
+  layers may change the header in any way, narrowing included: the last
+  header decides, and an entry that can no longer apply is a warning, since an
+  error would make narrowing impossible. An alternative is evaluated as a
+  context is, so references in it see it, and an operation on a resolvable is
+  done in each alternative, at the nearest place, rather than being an
+  error. A plain value where a `Resolvable` is expected stays an error, as
+  taking it for every key would hide a missing header.
 
 ## Appendix B. Canonical encoding
 
@@ -4883,6 +5145,7 @@ unsigned LEB128. Each value is a tag byte and a payload:
 | `0x0A` | named tuple                               | name, count, values                                                                                                                                                                                                                                                                                    |
 | `0x0B` | keyed value                               | name (empty for none), flag byte (bit 0 the defaults flag, bit 1 the scope flag), count of defaulted keys and the keys (integers ascending, then strings in byte order, then ids, those not from the root first, by their keys), count of entries, then per entry its key and value in insertion order |
 | `0x0C` | any other id (`@a.b`, `@::a`)             | `0x01` if from the root else `0x00`, count of keys, then each key as a name                                                                                                                                                                                                                            |
+| `0x0D` | resolvable (section 6.8)                  | count of parameters, then for each its name, the count of its values and each value (as an integer, string or boolean value), in domain order; then the count of alternatives and each alternative's value in domain order, identical ones as many times as they are there                              |
 
 A name is a length and UTF-8 bytes. A key is encoded as a value (tag
 `0x02` or `0x05`, and for an id key `0x06` or `0x0C`, the id as the value

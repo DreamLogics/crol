@@ -104,6 +104,7 @@ fn starts_expr(kind: SyntaxKind) -> bool {
             | AT
             | AMP
             | DOLLAR
+            | BACKSLASH
             | L_BRACE
             | L_BRACK
             | L_PAREN
@@ -155,6 +156,15 @@ impl Parser<'_> {
     /// trivia in between.
     fn current_is_adjacent(&self) -> bool {
         self.pos < self.tokens.len() && !self.tokens[self.pos].kind.is_trivia()
+    }
+
+    /// Whether the token after the current one directly follows it, as the
+    /// `=` of `==` does.
+    fn next_follows(&self) -> bool {
+        match (self.nth_index(0), self.nth_index(1)) {
+            (Some(a), Some(b)) => b == a + 1,
+            _ => false,
+        }
     }
 
     /// Whether the `n`-th token from `pos` directly follows the one before it.
@@ -968,14 +978,23 @@ impl Parser<'_> {
     /// The token after the `<...>` at the `n`-th token, if it holds only what
     /// a condition can hold, on one line.
     fn after_variant(&self, mut n: usize) -> Option<usize> {
+        // Inside parentheses, a comparison's operators and operands
+        // (`SPEC.md` 6.8): its `>` does not close the selector.
+        let mut depth = 0usize;
         loop {
             n += 1;
             if self.nth_starts_line(n) {
                 return None;
             }
             match self.nth(n) {
-                R_ANGLE => return Some(n + 1),
-                IDENT | BANG | AMP | PIPE | CARET | PLUS | L_PAREN | R_PAREN => {}
+                R_ANGLE if depth == 0 => return Some(n + 1),
+                L_PAREN => depth += 1,
+                R_PAREN if depth > 0 => depth -= 1,
+                R_PAREN => return None,
+                IDENT | BANG | AMP | PIPE | CARET | PLUS => {}
+                L_ANGLE | R_ANGLE | EQ | MINUS | STAR | SLASH | PERCENT | INT | FLOAT | STRING
+                | RAW_STRING | CHAR | TRUE_KW | FALSE_KW | DOLLAR
+                    if depth > 0 => {}
                 _ => return None,
             }
         }
@@ -1373,6 +1392,7 @@ impl Parser<'_> {
                 self.bump();
                 self.finish();
             }
+            L_PAREN if self.paren_is_comparison() => self.compare(),
             L_PAREN => {
                 self.start(COND_PAREN);
                 self.bump();
@@ -1398,6 +1418,253 @@ impl Parser<'_> {
                 self.finish();
             }
             _ => self.error_missing("expected a variant name"),
+        }
+    }
+
+    /// Whether the `(` here starts a comparison, `(level >= 1)`, rather
+    /// than a group (`SPEC.md` 6.8): it holds `<`, `>` or `=` before its
+    /// `)`, at its own level.
+    fn paren_is_comparison(&self) -> bool {
+        let mut depth = 0usize;
+        let mut operator = false;
+        let mut n = 1;
+        loop {
+            match self.nth(n) {
+                L_PAREN => depth += 1,
+                R_PAREN if depth == 0 => return operator,
+                R_PAREN => depth -= 1,
+                L_ANGLE | R_ANGLE | EQ if depth == 0 => operator = true,
+                L_BRACE | R_BRACE | COMMA | COLON | EOF => return false,
+                _ => {}
+            }
+            n += 1;
+        }
+    }
+
+    /// `(a op b)`: a comparison in a condition (`SPEC.md` 6.8). The
+    /// operands are parameters, literals and constants, with arithmetic.
+    fn compare(&mut self) {
+        let outer = self.among_entries;
+        self.among_entries = false;
+        self.start(COND_COMPARE);
+        self.bump(); // `(`
+        self.cmp_sum(0);
+        if self.compare_op() {
+            self.cmp_sum(0);
+            if self.at_compare_op() {
+                self.error("comparisons do not chain: write `(a < b) & (b < c)`");
+                self.recover_until(&[R_PAREN, R_ANGLE, L_BRACE, COMMA, R_BRACE]);
+            }
+        } else {
+            self.error_missing("expected `==`, `!=`, `<`, `<=`, `>` or `>=`");
+            self.recover_until(&[R_PAREN, R_ANGLE, L_BRACE, COMMA, R_BRACE]);
+        }
+        self.expect(R_PAREN, "`)`");
+        self.finish();
+        self.among_entries = outer;
+    }
+
+    fn at_compare_op(&self) -> bool {
+        match self.current() {
+            L_ANGLE | R_ANGLE => true,
+            EQ | BANG => self.nth(1) == EQ && self.next_follows(),
+            _ => false,
+        }
+    }
+
+    /// The operator of a comparison, if one is here: `==`, `!=`, `<`, `<=`,
+    /// `>` or `>=`, its tokens adjacent.
+    fn compare_op(&mut self) -> bool {
+        match self.current() {
+            L_ANGLE | R_ANGLE => {
+                self.bump();
+                if self.at(EQ) && self.current_is_adjacent() {
+                    self.bump();
+                }
+                true
+            }
+            EQ | BANG if self.nth(1) == EQ && self.next_follows() => {
+                self.bump();
+                self.bump();
+                true
+            }
+            EQ => {
+                self.error("equality is written `==`");
+                self.bump();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// An operand of a comparison: `+` and `-`, then `*`, `/` and `%`.
+    fn cmp_sum(&mut self, level: usize) {
+        const LEVELS: [&[SyntaxKind]; 2] = [&[PLUS, MINUS], &[STAR, SLASH, PERCENT]];
+        let Some(ops) = LEVELS.get(level) else {
+            self.cmp_unary();
+            return;
+        };
+        let checkpoint = self.checkpoint();
+        self.cmp_sum(level + 1);
+        let mut chain = 0;
+        while ops.contains(&self.current()) {
+            if self.depth + chain >= MAX_NESTING {
+                if !self.reported_depth {
+                    self.reported_depth = true;
+                    self.error(format!(
+                        "this expression is nested too deeply; the limit is {MAX_NESTING} levels"
+                    ));
+                }
+                break;
+            }
+            chain += 1;
+            self.start_at(checkpoint, BINARY_EXPR);
+            self.bump();
+            self.cmp_sum(level + 1);
+            self.finish();
+        }
+    }
+
+    fn cmp_unary(&mut self) {
+        if !self.enter() {
+            return;
+        }
+        match self.current() {
+            MINUS => {
+                self.start(PREFIX_EXPR);
+                self.bump();
+                self.cmp_unary();
+                self.finish();
+            }
+            INT | FLOAT | STRING | RAW_STRING | CHAR | TRUE_KW | FALSE_KW => {
+                self.start(LITERAL);
+                self.bump();
+                self.finish();
+            }
+            // A parameter, by its bare name.
+            IDENT => {
+                self.start(UNIT_NAME);
+                self.bump();
+                self.finish();
+            }
+            DOLLAR => self.constant(),
+            L_PAREN => {
+                self.start(PAREN_EXPR);
+                self.bump();
+                self.cmp_sum(0);
+                self.expect(R_PAREN, "`)`");
+                self.finish();
+            }
+            AMP => {
+                self.error(
+                    "a condition names a parameter bare: write `level`, not `&level`; data cannot be compared there",
+                );
+                self.reference();
+            }
+            _ => self.error_missing("expected a parameter, a literal or a constant"),
+        }
+        self.leave();
+    }
+
+    // ---- Resolvables (`SPEC.md` 6.8) ----
+
+    /// `\level in 0..3, elite -> expr`
+    fn resolvable(&mut self) {
+        let outer = self.among_entries;
+        self.start(RESOLVABLE);
+        self.bump(); // `\`
+        // The header's commas separate parameters, never entries.
+        self.among_entries = false;
+        loop {
+            match self.current() {
+                IDENT => self.param(),
+                TRUE_KW | FALSE_KW => {
+                    self.error("`true` and `false` cannot be parameter names");
+                    self.start(PARAM);
+                    self.bump();
+                    self.finish();
+                }
+                _ => {
+                    self.error_missing("expected a parameter name");
+                    self.recover_until(&[COMMA, ARROW, L_BRACE, R_BRACE]);
+                }
+            }
+            if !self.eat(COMMA) || self.at(ARROW) {
+                break;
+            }
+        }
+        if !self.expect(ARROW, "`->`") {
+            self.recover_until(&[ARROW, R_BRACE, COMMA]);
+            self.eat(ARROW);
+        }
+        self.among_entries = outer;
+        if starts_expr(self.current()) {
+            self.expr();
+        } else {
+            self.error_missing("expected the resolvable's value after `->`");
+        }
+        self.finish();
+    }
+
+    /// `level in 0..3 | 5`, or a boolean's bare `elite`.
+    fn param(&mut self) {
+        self.start(PARAM);
+        self.bump(); // the name
+        if self.at(IDENT) && self.nth_text(0) == "in" {
+            self.bump_as(IN_KW);
+            loop {
+                self.param_alt();
+                if !self.eat(PIPE) {
+                    break;
+                }
+            }
+        } else if !matches!(self.current(), COMMA | ARROW) {
+            self.error_missing("expected `in`, `,` or `->`");
+            self.recover_until(&[COMMA, ARROW, L_BRACE, R_BRACE]);
+        }
+        self.finish();
+    }
+
+    /// `0..3`, `0..=2`, `-1`, `"a"`, `true`.
+    fn param_alt(&mut self) {
+        self.start(PARAM_ALT);
+        match self.current() {
+            MINUS | INT => {
+                self.signed_int();
+                if self.at(DOT2) {
+                    self.bump();
+                    if self.at(EQ) && self.current_is_adjacent() {
+                        self.bump();
+                    }
+                    if matches!(self.current(), MINUS | INT) {
+                        self.signed_int();
+                    } else {
+                        self.error_missing("expected the end of the range");
+                    }
+                }
+            }
+            STRING | RAW_STRING | TRUE_KW | FALSE_KW => self.bump(),
+            FLOAT => {
+                self.error("a parameter cannot take floats: its values must be few and exact");
+                self.bump();
+            }
+            CHAR => {
+                self.error("a parameter takes integers, strings or booleans, not chars");
+                self.bump();
+            }
+            _ => self.error_missing("expected a value or a range"),
+        }
+        self.finish();
+    }
+
+    fn signed_int(&mut self) {
+        if self.at(MINUS) {
+            self.bump();
+        }
+        if self.at(INT) {
+            self.bump();
+        } else {
+            self.error_missing("expected an integer");
         }
     }
 
@@ -1498,6 +1765,7 @@ impl Parser<'_> {
             AT => self.id(),
             AMP => self.reference(),
             DOLLAR => self.constant(),
+            BACKSLASH => self.resolvable(),
             L_BRACE => {
                 self.start(BLOCK);
                 self.block_body();
