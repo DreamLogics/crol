@@ -31,7 +31,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! crol = "0.4"
+//! crol = "0.5"
 //! serde = { version = "1", features = ["derive"] }
 //! ```
 //!

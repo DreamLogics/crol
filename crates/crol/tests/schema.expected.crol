@@ -1,4 +1,4 @@
-#![schema("crate:crol@0.4")]
+#![schema("crate:crol@0.5")]
 
 Schema {
     format: 1,

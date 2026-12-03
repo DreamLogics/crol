@@ -9,6 +9,8 @@ Before 1.0, any release may change the format (`SPEC.md` 14.6).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-03
+
 ### Added
 
 - Resolvables (#41, `SPEC.md` 6.8, 10.15): a value written once for every
@@ -80,10 +82,11 @@ Before 1.0, any release may change the format (`SPEC.md` 14.6).
 
 ### Changed
 
-- The `.crob` format is version 10, for constants (`$name`, kept by name); it was
-  version 9 for seals and the macros `min!`, `max!` and `abs!`. Files of an
-  earlier version are compiled again. A build of `main` from between the seal
-  and macro changes reports a version 9 file that uses the new macros as corrupt.
+- The `.crob` format is version 11, for resolvables; it was 8 in 0.4.1, 9 on
+  `main` for seals and the macros `min!`, `max!` and `abs!`, and 10 for constants
+  (`$name`, kept by name). Files of an earlier version are compiled again. A
+  build of `main` from between the seal and macro changes reports a version 9
+  file that uses the new macros as corrupt.
 - `$` is a token: `$name` is a constant, and `$` elsewhere is an error as it was.
   `crol_eval::DataOptions` has the field `constants`, `SchemaFile` the field
   `constants` and `Project` the field `constants`, so code that builds them
@@ -786,7 +789,8 @@ What changed during development, before anything was published.
   cursor, keep an existing `:`, and are triggered where keys and values
   start; a document just opened is evaluated at once.
 
-[Unreleased]: https://github.com/DreamLogics/crol/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/DreamLogics/crol/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/DreamLogics/crol/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/DreamLogics/crol/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/DreamLogics/crol/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/DreamLogics/crol/compare/v0.2.0...v0.3.0
