@@ -150,7 +150,8 @@ pub fn check_view(
 /// evaluated context. Without a schema, an id that names nothing is a
 /// warning; with one, [`check_view`] reports those, and this says where the
 /// first id names something only through a `#[crol(scope)]` type, since an
-/// application's loader needs the schema for that.
+/// application's loader needs the schema for that, unless the schema says
+/// that it is loaded with ([`SchemaFile::loaded_with_schema`]).
 pub fn check_ids(
     data: DataView<'_>,
     schema: Option<&SchemaFile>,
@@ -173,8 +174,9 @@ pub fn check_ids(
                     }
                 }
             }
-            // Once is enough to say it.
+            // Once is enough to say it, and not at all to a loader that has it.
             Some(_) if index > 0 => {}
+            Some(schema) if schema.loaded_with_schema => {}
             Some(schema) => {
                 let mut typed = crate::IdResolver::new(value).schema(schema);
                 if let Some(root) = root {
@@ -198,7 +200,8 @@ pub fn check_ids(
                         format!(
                             "the id `{}` names `{target}` through a `#[crol(scope)]` type of the \
                              schema; an application's loader needs the schema for this \
-                             (`CrolComposer::schema`)",
+                             (`CrolComposer::schema`), and a schema built for such a loader \
+                             says so with `loaded_with_schema`",
                             id.id
                         ),
                     ));

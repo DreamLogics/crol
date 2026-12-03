@@ -667,6 +667,7 @@ mod tests {
             types: types.into_iter().map(|(p, d)| (p.to_owned(), d)).collect(),
             constraints: Default::default(),
             constants: Default::default(),
+            loaded_with_schema: false,
         }
     }
 
