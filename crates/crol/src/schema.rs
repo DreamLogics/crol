@@ -106,7 +106,9 @@ pub struct SchemaFile {
     /// must be given, and fit its type.
     #[serde(default)]
     pub constants: BTreeMap<String, ConstantDef>,
-    /// Whether the application loads the data with this schema, so that ids resolve through `#[crol(scope)]` types as tools resolve them: tools then do not say that the loader needs the schema (`SPEC.md` 10.5).
+    /// Whether the application loads the data with this schema, so that ids
+    /// resolve through `#[crol(scope)]` types as tools resolve them: tools
+    /// then do not say that the loader needs the schema (`SPEC.md` 10.5).
     #[serde(default)]
     pub loaded_with_schema: bool,
 }

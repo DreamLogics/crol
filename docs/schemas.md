@@ -752,7 +752,9 @@ fn crol_schema() {
 ```
 
 This writes `loaded_with_schema: true` in the schema file. Say it only where
-the loader really is given the schema, as for a crate that ships both.
+the loader really is given the schema, as for a crate that ships both. Anyone
+who loads that data with a loader of their own must then give it the schema too,
+since the warning no longer reminds them.
 
 ## Checking from Rust
 

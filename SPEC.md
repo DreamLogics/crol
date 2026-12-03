@@ -3063,7 +3063,9 @@ loader either, so the application says in the schema that it loads with
 it: `crol::schema::build::<T>().loaded_with_schema()`, written as
 `loaded_with_schema: true` in the schema file (section 10.10). Then they
 do not say it. A crate that publishes a schema and the loader that uses it
-says it once, for everyone whose data names that schema.
+says it once, for everyone whose data names that schema; an application
+that loads such data with a loader of its own must then give it the schema
+too, since the tools no longer say so.
 
 **For tools,** `crol::IdResolver::new(&root).schema(&schema)` resolves the
 ids of evaluated data as the loader does, and `crol::check_ids` reports
