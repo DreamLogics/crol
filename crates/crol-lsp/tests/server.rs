@@ -1072,8 +1072,15 @@ fn the_project_file_is_checked_against_its_schema() {
 fn remote_schemas_are_fetched_without_blocking() {
     let dir = workspace("lsp-remote-schema", &[("config.crol", "")]);
     let config = uri(&dir.join("config.crol"));
-    // Nothing listens there, so fetching fails at once.
-    let text = "#![schema(\"https://127.0.0.1:9/schema.crol\")]\n\n{ replicas: 2 }";
+    // A listener that never answers keeps the fetch going until it is
+    // dropped, which ends the connection and so fails the fetch. A port
+    // where nothing listens could fail it before "fetching" is published.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!(
+        "https://127.0.0.1:{}/schema.crol",
+        listener.local_addr().unwrap().port()
+    );
+    let text = format!("#![schema(\"{url}\")]\n\n{{ replicas: 2 }}");
     let open = |client: &Client| {
         client.notify(
             "textDocument/didOpen",
@@ -1100,10 +1107,8 @@ fn remote_schemas_are_fetched_without_blocking() {
     let client = Client::start(&dir);
     open(&client);
     let diagnostics = client.diagnostics_for(&config, |d| !d.is_empty());
-    assert_eq!(
-        message(&diagnostics),
-        "schema: fetching `https://127.0.0.1:9/schema.crol`"
-    );
+    assert_eq!(message(&diagnostics), format!("schema: fetching `{url}`"));
+    drop(listener);
     let diagnostics =
         client.diagnostics_for(&config, |d| message(d).starts_with("schema: cannot fetch"));
     assert_eq!(diagnostics[0]["range"]["start"]["line"], 0);
