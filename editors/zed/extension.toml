@@ -9,7 +9,7 @@ languages = ["languages/crol"]
 
 [grammars.crol]
 repository = "https://github.com/DreamLogics/crol"
-rev = "5c63fc38c2393ae1440eec4ac5426694706f9f48"
+rev = "a117889fd97fcaf0409fb849be9b6ec7218709bc"
 path = "tree-sitter-crol"
 
 [language_servers.crol]

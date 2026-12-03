@@ -18,4 +18,4 @@ args = ["lsp"]
 
 [[grammar]]
 name = "crol"
-source = { git = "https://github.com/DreamLogics/crol", rev = "5c63fc38c2393ae1440eec4ac5426694706f9f48", subpath = "tree-sitter-crol" }
+source = { git = "https://github.com/DreamLogics/crol", rev = "a117889fd97fcaf0409fb849be9b6ec7218709bc", subpath = "tree-sitter-crol" }
