@@ -1104,6 +1104,7 @@ fn schema_files_of_every_shape_pass_their_own_schema() {
             .collect(),
         constraints: Default::default(),
         constants: Default::default(),
+        loaded_with_schema: true,
     };
     check(&schema.to_text().unwrap());
     assert_eq!(

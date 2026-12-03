@@ -758,6 +758,38 @@ fn explain_says_which_scope_an_id_resolved_in() {
     .assert_eq(&explain(&["ui.crod", "port"]));
 }
 
+#[test]
+fn check_says_the_loader_needs_the_schema_unless_the_schema_says_it_has_it() {
+    // An id that names something only through a `#[crol(scope)]` type
+    // (`SPEC.md` 10.5).
+    let ui = "+dashboard: Screen { layout: [@filter], filter: 1 },\n";
+    let loaded = SCREEN_SCHEMA.replacen(
+        "    root: \"app::Screens\",\n",
+        "    root: \"app::Screens\",\n    loaded_with_schema: true,\n",
+        1,
+    );
+    assert_ne!(loaded, SCREEN_SCHEMA);
+    let dir = tree(
+        "loader-schema",
+        &[
+            ("schema.crol", SCREEN_SCHEMA),
+            ("loaded.crol", &loaded),
+            ("ui.crod", ui),
+        ],
+    );
+    let output = crol(&dir, &["check", "ui.crod", "--schema", "schema.crol"]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        stderr(&output).contains(
+            "the id `@filter` names `dashboard.filter` through a `#[crol(scope)]` type of the schema"
+        ),
+        "{output:?}"
+    );
+    let output = crol(&dir, &["check", "ui.crod", "--schema", "loaded.crol"]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(!stderr(&output).contains("warning"), "{output:?}");
+}
+
 // ---- Layer stacks (`SPEC.md` 11, 12.4) ----
 
 const THEME_SCHEMA: &str = r#"Schema {

@@ -3058,7 +3058,14 @@ loader does not read `#![schema]`. Without it, the same data resolves as if
 there were none of those scopes, and its id keys are compared so too: the
 evaluator has the scope types from the same schema (section 3.2). The loader cannot see this by itself;
 `crol check` and the language server, which have the schema, say so at
-the first id that resolves only through such a type.
+the first id that resolves only through such a type. They cannot see the
+loader either, so the application says in the schema that it loads with
+it: `crol::schema::build::<T>().loaded_with_schema()`, written as
+`loaded_with_schema: true` in the schema file (section 10.10). Then they
+do not say it. A crate that publishes a schema and the loader that uses it
+says it once, for everyone whose data names that schema; an application
+that loads such data with a loader of its own must then give it the schema
+too, since the tools no longer say so.
 
 **For tools,** `crol::IdResolver::new(&root).schema(&schema)` resolves the
 ids of evaluated data as the loader does, and `crol::check_ids` reports
@@ -3565,7 +3572,10 @@ order (sorted by path), so the file is stable for version control.
 constant's name to `{ ty, doc }`, its type expression and doc (section
 6.1.4): `constants: { foo_count: { ty: U32, .. }, limits: { ty:
 Named("app::Limits"), doc: "..." } }`. Like `explicit_defaults`, it
-changed no `format` (below).
+changed no `format` (below). `loaded_with_schema: true`, written only when
+the program says so (`.loaded_with_schema()`), says that the application
+loads the data with this schema, so tools do not warn that it needs it for
+`#[crol(scope)]` types (section 10.5). It changed no `format` either.
 
 **Paths** are the Rust module path followed by the type's name as data
 writes it (`app::net::Config`, section 4.1). A generic type used with

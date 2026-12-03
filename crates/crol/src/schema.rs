@@ -106,6 +106,11 @@ pub struct SchemaFile {
     /// must be given, and fit its type.
     #[serde(default)]
     pub constants: BTreeMap<String, ConstantDef>,
+    /// Whether the application loads the data with this schema, so that ids
+    /// resolve through `#[crol(scope)]` types as tools resolve them: tools
+    /// then do not say that the loader needs the schema (`SPEC.md` 10.5).
+    #[serde(default)]
+    pub loaded_with_schema: bool,
 }
 
 /// By hand, so that a schema without constraints is written as it always
@@ -113,8 +118,10 @@ pub struct SchemaFile {
 impl Serialize for SchemaFile {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct as _;
-        let fields =
-            3 + usize::from(!self.constraints.is_empty()) + usize::from(!self.constants.is_empty());
+        let fields = 3
+            + usize::from(!self.constraints.is_empty())
+            + usize::from(!self.constants.is_empty())
+            + usize::from(self.loaded_with_schema);
         let mut out = serializer.serialize_struct("Schema", fields)?;
         out.serialize_field("format", &self.format)?;
         out.serialize_field("root", &self.root)?;
@@ -124,6 +131,9 @@ impl Serialize for SchemaFile {
         }
         if !self.constants.is_empty() {
             out.serialize_field("constants", &self.constants)?;
+        }
+        if self.loaded_with_schema {
+            out.serialize_field("loaded_with_schema", &true)?;
         }
         out.end()
     }
@@ -549,6 +559,25 @@ impl SchemaFile {
         self.with_documented_constant::<T>(name, "")
     }
 
+    /// Says that the application loads the data with this schema
+    /// (`CrolComposer::schema`, `crol::from_str_with_schema`), so that ids
+    /// resolve through `#[crol(scope)]` types as tools resolve them. Tools
+    /// then do not warn that the loader needs the schema (`SPEC.md` 10.5).
+    /// Say it where the code that builds the schema is the code that loads
+    /// with it, as for a crate that publishes both.
+    ///
+    /// ```no_run
+    /// # use std::collections::BTreeMap;
+    /// crol::schema::build::<BTreeMap<String, u16>>()
+    ///     .loaded_with_schema()
+    ///     .check_file("crol/schema.crol")
+    ///     .unwrap();
+    /// ```
+    pub fn loaded_with_schema(mut self) -> Self {
+        self.loaded_with_schema = true;
+        self
+    }
+
     /// [`with_constant`](Self::with_constant), with a doc that editors show
     /// where the data uses it.
     pub fn with_documented_constant<T: Schema + ?Sized>(mut self, name: &str, doc: &str) -> Self {
@@ -872,6 +901,7 @@ pub fn build<T: Schema + ?Sized>() -> SchemaFile {
         types: registry.types,
         constraints: registry.constraints,
         constants: BTreeMap::new(),
+        loaded_with_schema: false,
     }
 }
 
@@ -1558,6 +1588,14 @@ impl Schema for SchemaFile {
                             constants,
                             "The constants the program gives, by name (`SPEC.md` 6.1.4): each must be given, and fit its type.",
                             recorded_default(&BTreeMap::<String, String>::new()),
+                        ),
+                    ),
+                    (
+                        "loaded_with_schema",
+                        field(
+                            TypeExpr::Bool,
+                            "Whether the application loads the data with this schema, so that ids resolve through `#[crol(scope)]` types as tools resolve them: tools then do not say that the loader needs the schema (`SPEC.md` 10.5).",
+                            recorded_default(&false),
                         ),
                     ),
                 ],

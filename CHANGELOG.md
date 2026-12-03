@@ -9,6 +9,17 @@ Before 1.0, any release may change the format (`SPEC.md` 14.6).
 
 ## [Unreleased]
 
+### Added
+
+- A schema can say that the application loads its data with it (#45, `SPEC.md`
+  10.5, 10.10): `crol::schema::build::<T>().loaded_with_schema()`, written as
+  `loaded_with_schema: true` in the schema file. `crol check` and the language
+  server then no longer warn at an id that resolves through a `#[crol(scope)]`
+  type that the loader needs the schema, a warning that whoever edits the data
+  could not act on. The warning, where it remains, names the setting. Schema
+  files that do not say it are unchanged, and so is `format`. `SchemaFile` has the
+  new public field `loaded_with_schema`.
+
 ## [0.5.0] - 2026-12-03
 
 ### Added

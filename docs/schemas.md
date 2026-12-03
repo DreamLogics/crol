@@ -738,6 +738,24 @@ Without the schema, ids in a `#[crol(scope)]` type resolve as if it were no
 scope, so your program and `crol check` would disagree. `crol check` and your
 editor point this out at the first id it changes.
 
+They cannot see your loader, so once it has the schema, say so in the schema
+file, and the warning goes away for everyone whose data uses it:
+
+```rust
+#[test]
+fn crol_schema() {
+    crol::schema::build::<Definition>()
+        .loaded_with_schema()
+        .check_file("crol/schema.crol")
+        .unwrap();
+}
+```
+
+This writes `loaded_with_schema: true` in the schema file. Say it only where
+the loader really is given the schema, as for a crate that ships both. Anyone
+who loads that data with a loader of their own must then give it the schema too,
+since the warning no longer reminds them.
+
 ## Checking from Rust
 
 `crol::check` applies the same checks to evaluated data, without deserializing,
